@@ -12,16 +12,13 @@ OneDriveSync is a Java 17 command-line application. It mirrors one or more local
 - **Constraints:** fast, minimal dependencies, ready for a future UI.
 - **Empty local folders are not mirrored.** Remote folders that become empty after deletes or moves are removed.
 
-## 2. Build and modules
+## 2. Build and structure
 
-Maven multi-module project.
+A **single-module** Maven project, built as one runnable jar (`OneDriveSync.jar`, maven-shade-plugin).
 
-| Module | Contents |
-|---|---|
-| `onedrivesync-core` | Library: crypto, file format, name encoding, scanning, diff, Graph client, auth. **No console I/O.** |
-| `onedrivesync-cli` | `Main`, argument parsing, plan printing, `[y/N]` approval. Built as a runnable jar (maven-shade-plugin). |
-| `onedrivesync-recovery` | `Recover.java`: a single source file that needs only the JDK (see §9). |
-| `onedrivesync-ui` | Later. Reuses core unchanged. |
+- `com.onedrivesync.*` (everything except `cli`): the core: crypto, file format, name encoding, scanning, diff, Graph client, auth. **No console I/O.**
+- `com.onedrivesync.cli`: `Main`, argument parsing, plan printing, `[y/N]` approval. The only package that prints or reads the console. A future UI would be another package that reuses the core unchanged.
+- `Recover.java`: a single source file that needs only the JDK (see §9). It will live outside `src/` (e.g. `recovery/`), since it is not compiled into the jar.
 
 **Dependencies**
 - Runtime: `jackson-databind` only. HTTP is the JDK's `java.net.http.HttpClient`, and crypto is the JDK's own JCA.
@@ -39,7 +36,7 @@ restoreService.restore(remotePath, localRoot, progressListener, cancellationToke
 
 The caller supplies a `PasswordProvider` (which reads the key file) and an `AuthPrompter` (which opens the browser). The core reports progress, per-file errors and completion as events, and it never prints anything.
 
-### Package layout (core)
+### Package layout (core, under `com.onedrivesync`)
 
 | Package | Responsibility |
 |---|---|
