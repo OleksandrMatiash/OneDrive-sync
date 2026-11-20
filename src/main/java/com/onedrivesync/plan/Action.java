@@ -34,17 +34,6 @@ public sealed interface Action {
         }
     }
 
-    /**
-     * Moves/renames a whole remote folder with everything in it; {@code path} is the old location.
-     * Replaces the file moves, uploads and deletes that a renamed folder would otherwise cause.
-     */
-    record MoveFolder(String path, String to, int fileCount, long totalSize) implements Action {
-        @Override
-        public Type type() {
-            return Type.MOVE;
-        }
-    }
-
     record Delete(String path, long size) implements Action {
         @Override
         public Type type() {

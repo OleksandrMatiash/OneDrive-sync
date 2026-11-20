@@ -44,7 +44,7 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 | `model` | `LocalEntry`, `RemoteEntry`, `RemoteName` (parse and format of the encoded name) |
 | `local` | `LocalScanner` |
 | `remote` | `GraphClient` (retries, throttling), `Auth`, `RemoteScanner`, and the `RemoteStore` interface |
-| `plan` | `Differ`, `SyncPlan`, `Action` (a sealed interface: `Upload`, `Update`, `Move`, `MoveFolder`, `Delete`, `DeleteFolder`) |
+| `plan` | `Differ`, `SyncPlan`, `Action` (a sealed interface: `Upload`, `Update`, `Move`, `Delete`, `DeleteFolder`) |
 | `exec` | `Executor`: ordering, the parallel transfer pool, progress |
 
 `RemoteStore` has two implementations: Microsoft Graph, and a local folder. The local-folder one lets the whole pipeline be tested offline.
@@ -179,10 +179,8 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 
 1. **On both sides**, size or timestamp string differs → `Update`.
 2. **Local only** → candidate `Upload`. **Remote only** → candidate `Delete`.
-3. **Move or rename detection.**
-   - **Folders first.** A remote folder whose files are *all* deleted remotely and reappear, with the same relative path, size and timestamp (tiny files included), under one new folder that doesn't exist remotely is a `MoveFolder`: one PATCH of the folder's `name` and `parentReference`. It replaces all the file moves, uploads and deletes the rename would otherwise cause. The topmost matching folder wins. New files that were also added to the renamed folder are still uploaded. If anything in the folder doesn't match (an extra remote file, a changed file), the folder is not renamed as a whole and the file-level rules below apply.
-   - **Files.** Match the remaining deletion candidates to upload candidates by `(size, timestamp)`; the extension may differ, so changing it is still a rename. When the match is unique and the file isn't tiny (≥ 1 KiB), emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete.
-4. **Collapsing deletes.** A remote folder with no local counterpart becomes one `DeleteFolder` for its topmost level.
+3. **Move or rename detection.** Match deletion candidates to upload candidates by `(size, timestamp)`; the extension may differ, so changing it is still a rename. When the match is unique (exactly one candidate on each side), emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete. A renamed or moved folder is not a special case: each of its files becomes a `Move`, and the old folder, now empty, is removed by rule 4.
+4. **Collapsing deletes.** A remote folder that has no local file under it (so it would be empty once the plan is applied) becomes one `DeleteFolder`, for its topmost level only. The files inside that were deleted are listed with it; files that were moved out are not. Folders that hold excluded or unrecognised remote items are never removed.
 5. **Safety.** Warn loudly when the plan deletes more than X % of the remote files (wrong path, unmounted drive). Deleted items go to the OneDrive recycle bin.
 
 `--no-delete` and `--only …` filter the plan before it is written.
@@ -204,9 +202,7 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 # check:   9f3a1c07e2b4d856
 # Delete a line or put # in front of it to skip that action. Don't edit the lines themselves.
 ## MOVE (1)
-move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB
-move-folder	Docs/Old/	-> Docs/New/	14 files, 23 MB
-## UPLOAD (1, 2.4 MB)
+move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB## UPLOAD (1, 2.4 MB)
 upload	Docs/report.pdf	2.4 MB
 ## UPDATE (1)
 update	Docs/budget.xlsx	120 KB	2026-11-19_10-00-01 -> 2026-11-20_09-12-44
@@ -252,7 +248,7 @@ delete-folder	Old/Drafts/	14 files, 23 MB
 ## 10. Execution
 
 ### Order
-Folder moves → file moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file or folder out of it failed.
+Moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file out of it failed.
 
 ### Crash safety
 - **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.

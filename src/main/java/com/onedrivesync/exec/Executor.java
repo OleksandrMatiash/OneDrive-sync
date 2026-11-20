@@ -69,8 +69,6 @@ public final class Executor {
     public ExecutionResult execute(List<Action> actions, int threads, CancellationToken token) {
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, threads));
         try {
-            // folders first: later moves and uploads may target a folder that has just been renamed
-            runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.MoveFolder).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Move).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Upload).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Update).toList());
@@ -121,8 +119,6 @@ public final class Executor {
             update(u);
         } else if (a instanceof Action.Move m) {
             move(m);
-        } else if (a instanceof Action.MoveFolder m) {
-            moveFolder(m);
         } else if (a instanceof Action.Delete d) {
             delete(d);
         } else if (a instanceof Action.DeleteFolder f) {
@@ -179,24 +175,6 @@ public final class Executor {
             String folderId = store.ensureFolder(join(remoteRoot, folder));
             store.moveAndRename(item, folderId, enc.substring(slash + 1));
             finished("Moved " + m.path() + " -> " + m.to(), 0);
-        } catch (IOException | RuntimeException e) {
-            failedMoveSources.add(Entries.key(m.path()));
-            throw e;
-        }
-    }
-
-    private void moveFolder(Action.MoveFolder m) throws IOException {
-        try {
-            RemoteStore.Item item = snapshot.folderItems().get(Entries.key(m.path()));
-            if (item == null) {
-                throw new IOException("the remote folder was not found");
-            }
-            String enc = codec.encodeFolderPath(m.to());
-            int slash = enc.lastIndexOf('/');
-            String parent = slash < 0 ? "" : enc.substring(0, slash);
-            String parentId = store.ensureFolder(join(remoteRoot, parent));
-            store.moveAndRename(item, parentId, enc.substring(slash + 1));
-            finished("Moved folder " + m.path() + " -> " + m.to() + " (" + m.fileCount() + " files)", 0);
         } catch (IOException | RuntimeException e) {
             failedMoveSources.add(Entries.key(m.path()));
             throw e;
@@ -264,8 +242,6 @@ public final class Executor {
     private static String describe(Action a) {
         if (a instanceof Action.Move m) {
             return "move " + m.path() + " -> " + m.to();
-        } else if (a instanceof Action.MoveFolder m) {
-            return "move folder " + m.path() + " -> " + m.to();
         } else if (a instanceof Action.DeleteFolder f) {
             return "delete folder " + f.path();
         }

@@ -138,7 +138,7 @@ class ApplyTest {
     }
 
     @Test
-    void renamedFolderIsRenamedOnTheRemoteWithoutUploadingAnything() throws IOException {
+    void renamedFolderMovesItsFilesAndRemovesTheOldFolderWithoutUploading() throws IOException {
         write(local().resolve("docs/a.bin"), 3000, 1);
         write(local().resolve("docs/tiny.txt"), 10, 2);
         write(local().resolve("docs/sub/c.txt"), 20, 3);
@@ -147,12 +147,13 @@ class ApplyTest {
         Files.move(local().resolve("docs"), local().resolve("Документи"));
 
         SyncPlan plan = plan();
-        assertEquals(1, plan.actions().size(), plan.actions().toString());
-        assertTrue(plan.actions().get(0) instanceof com.onedrivesync.plan.Action.MoveFolder);
+        assertEquals(3, plan.count(com.onedrivesync.plan.Action.Type.MOVE), plan.actions().toString());
+        assertEquals(1, plan.count(com.onedrivesync.plan.Action.Type.DELETE), plan.actions().toString());
+        assertEquals(0, plan.count(com.onedrivesync.plan.Action.Type.UPLOAD));
 
         ExecutionResult result = apply(plan);
         assertTrue(result.success(), result.failures().toString());
-        assertEquals(1, result.done());
+        assertEquals(4, result.done());
         assertEquals(0, result.bytesUploaded());
         assertArrayEquals(Files.readAllBytes(local().resolve("Документи/tiny.txt")),
                 decryptRemote(plan, "Документи/tiny.txt"));

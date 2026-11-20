@@ -40,8 +40,6 @@ public record ParsedPlan(String localRoot, String remotePath, byte[] check, int 
             return new Entry(0, u.type(), u.path(), u.newStamp(), "");
         } else if (a instanceof Action.Move m) {
             return new Entry(0, m.type(), m.path(), m.to(), "");
-        } else if (a instanceof Action.MoveFolder m) {
-            return new Entry(0, m.type(), m.path() + "/", m.to() + "/", "");
         } else if (a instanceof Action.Delete d) {
             return new Entry(0, d.type(), d.path(), "", "");
         } else if (a instanceof Action.DeleteFolder f) {

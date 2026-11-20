@@ -105,14 +105,6 @@ public final class PlanFile {
                 expect(p.length == 4 && p[2].startsWith("-> ") && SIZE_COLUMN.matcher(p[3]).matches(), no, line);
                 return entry(no, Action.Type.MOVE, path(p[1], no, line), path(p[2].substring(3), no, line), line);
             }
-            case "move-folder" -> {
-                Matcher m = p.length == 4 ? FOLDER_COLUMN.matcher(p[3]) : null;
-                expect(m != null && m.matches() && p[1].endsWith("/") && p[2].startsWith("-> ") && p[2].endsWith("/"),
-                        no, line);
-                path(p[1].substring(0, p[1].length() - 1), no, line);
-                path(p[2].substring(3, p[2].length() - 1), no, line);
-                return entry(no, Action.Type.MOVE, p[1], p[2].substring(3), line);
-            }
             case "delete" -> {
                 expect(p.length == 3 && SIZE_COLUMN.matcher(p[2]).matches(), no, line);
                 return entry(no, Action.Type.DELETE, path(p[1], no, line), "", line);
@@ -205,9 +197,6 @@ public final class PlanFile {
         if (a instanceof Move m) {
             sb.append("move\t").append(m.path()).append("\t-> ").append(m.to()).append('\t')
                     .append(humanSize(m.size())).append('\n');
-        } else if (a instanceof Action.MoveFolder m) {
-            sb.append("move-folder\t").append(m.path()).append("/\t-> ").append(m.to()).append("/\t")
-                    .append(m.fileCount()).append(" files, ").append(humanSize(m.totalSize())).append('\n');
         } else if (a instanceof Upload u) {
             sb.append("upload\t").append(u.path()).append('\t').append(humanSize(u.size())).append('\n');
         } else if (a instanceof Update u) {
