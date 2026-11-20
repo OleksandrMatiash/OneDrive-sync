@@ -55,13 +55,24 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 ## 3. CLI
 
 ```
-OneDriveSync sync    <localPath> <oneDrivePath> [--dry-run] [--yes] [--threads N] [--exclude glob]
+OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,delete]
+OneDriveSync apply   <plan.txt> [--threads N]
 OneDriveSync restore <oneDrivePath> <localPath>
-OneDriveSync verify  <localPath> <oneDrivePath>
-OneDriveSync init    <oneDrivePath>
+OneDriveSync verify  <localPath> <oneDrivePath> [--sample N] [--path sub]
+OneDriveSync init
 ```
 
-To sync several folders, run `sync` once per folder pair.
+Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the only command that writes to OneDrive). There is no combined `sync` command. To sync several folders, run `plan` / `apply` once per folder pair.
+
+- **`init`** creates `OneDriveSync.key` in the application folder with a strong random passphrase and reminds the user to back it up. It refuses to overwrite an existing key file. It touches nothing in OneDrive: the first `apply` creates the remote folder, generates the salt and uploads `Recover.java`.
+- **`plan`** scans both sides, computes the plan (§8) and writes it to a plan file (§8a). It changes nothing.
+- **`--exclude <pattern>`** (repeatable) skips files or folders during `plan`.
+  - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
+  - Excluded paths are ignored **on both sides**: they are never uploaded, and copies already in OneDrive are never deleted or moved.
+  - The plan file header records the patterns, and `apply` uses the same ones for its fresh scan.
+- **`apply`** reads the plan file, does a **fresh scan** of both sides, and runs only the actions that are both in the file and in the fresh plan (§8a). It shows a summary and asks `[y/N]` before running anything.
+- **`plan`, `apply`, `restore` and `verify`** never create a missing key file; they stop with an error that suggests `init`.
+- **`verify`** is read-only. It downloads and decrypts the remote files that the plan would consider up to date and compares them byte by byte with the local files. It reports corrupted or undecryptable files, size mismatches, content that differs despite matching size and timestamp, and pending changes. `--sample N` checks N random files; `--path <sub>` checks one subfolder.
 
 ## 4. Authentication
 
@@ -172,7 +183,53 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 4. **Collapsing deletes.** A remote folder with no local counterpart becomes one `DeleteFolder` for its topmost level.
 5. **Safety.** Warn loudly when the plan deletes more than X % of the remote files (wrong path, unmounted drive). Deleted items go to the OneDrive recycle bin.
 
-**Plan output:** the actions with **decoded** paths, counts and total bytes, then `[y/N]`. `--dry-run` only prints; `--yes` skips the prompt.
+`--no-delete` and `--only …` filter the plan before it is written.
+
+## 8a. Plan file and the plan → apply flow
+
+### Plan file
+- `plan` writes the file to `--out`, or by default to `OneDriveSync-plan-<yyyy-MM-dd_HH-mm-ss>.txt` in the current folder, and prints the totals.
+- It is plain UTF-8 text with **decoded** paths. Columns are tab-separated, so paths with spaces are safe.
+- The header stores the local path, the remote path, the creation time and the key's `check` value. So `apply` needs only the file, and it refuses to run if the key file has changed since.
+- **Editing:** the user may delete a line or put `#` in front of it to skip that action. Changing a line is not allowed; `apply` reports it with its line number and stops.
+
+```
+# OneDriveSync plan
+# created: 2026-11-20 14:02:11
+# local:   D:\Docs
+# remote:  /Backup/Docs
+# check:   9f3a1c07e2b4d856
+# Delete a line or put # in front of it to skip that action. Don't edit the lines themselves.
+## MOVE (1)
+move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB
+## UPLOAD (1, 2.4 MB)
+upload	Docs/report.pdf	2.4 MB
+## UPDATE (1)
+update	Docs/budget.xlsx	120 KB	2026-11-19_10-00-01 -> 2026-11-20_09-12-44
+## DELETE (2)
+delete	Old/notes.txt	1 KB
+delete-folder	Old/Drafts/	14 files, 23 MB
+#   Old/Drafts/a.docx
+#   Old/Drafts/b.docx
+#   ...
+```
+
+- **Folder deletes** are a single `delete-folder` line, carried out with one request. The files inside the folder follow it as `#` comment lines, so the user can see what will be deleted; they are for information only. Keeping one file means skipping the whole folder line.
+
+### Apply
+1. Read and validate the plan file: the header, the key `check`, and line syntax.
+2. Do a **fresh scan** of both sides and compute a fresh plan.
+3. Match actions by **(type, path)**, plus the target path for moves and the new timestamp for updates:
+   - **in the file and in the fresh plan, identical** → run it;
+   - **in the file, but no longer in the fresh plan** (for example the file was already deleted) → skipped and reported as "no longer needed";
+   - **in the file, but different in the fresh plan** (for example an update whose timestamp changed again) → skipped and reported as "changed since plan";
+   - **in the fresh plan, but not in the file** (new changes, or lines the user removed) → not run. New changes are reported, with a suggestion to run `plan` again.
+4. Show the summary of what will actually run and ask `[y/N]`.
+5. Execute (§10).
+
+### Skipping semantics
+- **A skipped upload, update or delete** means nothing happens this time; the action appears again in the next plan.
+- **A skipped move** means the file stays at its old remote path. No upload and no delete happen in its place.
 
 ## 9. Recovery tool (`Recover.java`)
 
@@ -215,3 +272,4 @@ Moves → uploads → updates → deletes → folder deletes. A move always runs
 - Confirm whether delta queries work on a subfolder in the target tenant.
 - The threshold X % for the mass-delete warning.
 - Default exclusion list.
+- Permanent exclusions (an exclusion list kept between runs): postponed. For now only `--exclude` on `plan`.
