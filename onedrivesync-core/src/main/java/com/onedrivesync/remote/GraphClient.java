@@ -1,0 +1,139 @@
+package com.onedrivesync.remote;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+
+/** Minimal Microsoft Graph HTTP client: bearer auth, throttling-aware retries, JSON and range reads. */
+public final class GraphClient {
+
+    public static final String BASE = "https://graph.microsoft.com/v1.0";
+    private static final int MAX_ATTEMPTS = 7;
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** Source of access tokens (normally {@link Auth}). */
+    public interface TokenSource {
+        String accessToken() throws IOException;
+    }
+
+    private final HttpClient http = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .connectTimeout(Duration.ofSeconds(30))
+            .build();
+    private final TokenSource tokens;
+
+    public GraphClient(TokenSource tokens) {
+        this.tokens = tokens;
+    }
+
+    /** GET returning parsed JSON, or {@code null} on 404. */
+    public JsonNode getJson(String url) throws IOException {
+        HttpResponse<String> resp = send(() -> authorized(url).GET().build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() == 404) {
+            return null;
+        }
+        if (resp.statusCode() / 100 != 2) {
+            throw error(url, resp.statusCode(), resp.body());
+        }
+        return JSON.readTree(resp.body());
+    }
+
+    /**
+     * Reads a byte range of a file's content. Graph answers with a redirect to a pre-authenticated
+     * download URL, which must be requested without the Authorization header.
+     */
+    public byte[] getRange(String contentUrl, long start, int length) throws IOException {
+        String range = "bytes=" + start + "-" + (start + length - 1);
+        HttpResponse<InputStream> resp = send(() -> authorized(contentUrl).header("Range", range).GET().build(),
+                HttpResponse.BodyHandlers.ofInputStream());
+        if (resp.statusCode() / 100 == 3) {
+            String location = resp.headers().firstValue("Location")
+                    .orElseThrow(() -> new IOException("Redirect without Location from " + contentUrl));
+            closeQuietly(resp.body());
+            resp = send(() -> HttpRequest.newBuilder(URI.create(location)).header("Range", range).GET().build(),
+                    HttpResponse.BodyHandlers.ofInputStream());
+        }
+        try (InputStream in = resp.body()) {
+            if (resp.statusCode() != 200 && resp.statusCode() != 206) {
+                throw error(contentUrl, resp.statusCode(), new String(in.readNBytes(2000)));
+            }
+            return in.readNBytes(length);
+        }
+    }
+
+    private HttpRequest.Builder authorized(String url) throws IOException {
+        return HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + tokens.accessToken());
+    }
+
+    private <T> HttpResponse<T> send(RequestFactory request, HttpResponse.BodyHandler<T> handler) throws IOException {
+        long backoffMs = 1000;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                HttpResponse<T> resp = http.send(request.create(), handler);
+                int code = resp.statusCode();
+                boolean retryable = code == 429 || code == 503 || code == 502 || code == 504;
+                if (!retryable || attempt == MAX_ATTEMPTS) {
+                    return resp;
+                }
+                long wait = resp.headers().firstValue("Retry-After").map(GraphClient::parseSeconds)
+                        .map(s -> s * 1000).orElse(backoffMs);
+                if (resp.body() instanceof InputStream in) {
+                    closeQuietly(in);
+                }
+                sleep(wait);
+            } catch (IOException e) {
+                if (attempt == MAX_ATTEMPTS) {
+                    throw e;
+                }
+                sleep(backoffMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted", e);
+            }
+            backoffMs = Math.min(backoffMs * 2, 60_000);
+        }
+    }
+
+    private static long parseSeconds(String s) {
+        try {
+            return Math.max(0, Math.min(Long.parseLong(s.trim()), 300));
+        } catch (NumberFormatException e) {
+            return 5;
+        }
+    }
+
+    private static void sleep(long ms) throws IOException {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted", e);
+        }
+    }
+
+    private static void closeQuietly(InputStream in) {
+        try {
+            in.close();
+        } catch (IOException ignored) {
+            // nothing to do
+        }
+    }
+
+    private static IOException error(String url, int status, String body) {
+        String text = body == null ? "" : body;
+        return new IOException("Graph request failed: HTTP " + status + " for " + url
+                + (text.isBlank() ? "" : " - " + text.substring(0, Math.min(300, text.length()))));
+    }
+
+    @FunctionalInterface
+    private interface RequestFactory {
+        HttpRequest create() throws IOException;
+    }
+}

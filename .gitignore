@@ -1,0 +1,6 @@
+target/
+OneDriveSync.key
+OneDriveSync.properties
+OneDriveSync-plan-*.txt
+.idea/
+*.iml

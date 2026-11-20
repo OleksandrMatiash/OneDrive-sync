@@ -65,6 +65,7 @@ OneDriveSync init
 Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the only command that writes to OneDrive). There is no combined `sync` command. To sync several folders, run `plan` / `apply` once per folder pair.
 
 - **`init`** creates `OneDriveSync.key` in the application folder with a strong random passphrase and reminds the user to back it up. It refuses to overwrite an existing key file. It touches nothing in OneDrive: the first `apply` creates the remote folder, generates the salt and uploads `Recover.java`.
+  It also creates a template `OneDriveSync.properties` (`clientId`, `tenantId`) for the Entra ID app registration; `ONEDRIVESYNC_CLIENT_ID` / `ONEDRIVESYNC_TENANT_ID` override it. The application folder is the jar's folder, or `ONEDRIVESYNC_HOME`.
 - **`plan`** scans both sides, computes the plan (§8) and writes it to a plan file (§8a). It changes nothing.
 - **`--exclude <pattern>`** (repeatable) skips files or folders during `plan`.
   - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
@@ -149,7 +150,7 @@ check     = first 8 bytes of HMAC-SHA256(masterKey, "check")
 - Names are normalized to Unicode NFC before encoding.
 - **Permutation:** a Fisher–Yates shuffle driven by the byte stream `HMAC-SHA256(nameKey, className || counter)`, counter = 0, 1, 2, … The tables are built once per run, and decoding uses the inverse table.
 - Encoding preserves length, which helps with OneDrive's 400-character path limit.
-- **Folder-name guards:** reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`…), a leading `~$`, and trailing dots or spaces must be escaped. File names get this protection from the metadata suffix.
+- **Folder-name guards:** reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`…) and a leading `~$` get a `!` prefix; a name that already starts with `!` gets one too, so a leading `!` in an encoded folder name is always an escape. Names with trailing dots or spaces cannot exist on Windows and are rejected. File names get this protection from the metadata suffix.
 
 ### Remote file name format
 
@@ -191,6 +192,7 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 - `plan` writes the file to `--out`, or by default to `OneDriveSync-plan-<yyyy-MM-dd_HH-mm-ss>.txt` in the current folder, and prints the totals.
 - It is plain UTF-8 text with **decoded** paths. Columns are tab-separated, so paths with spaces are safe.
 - The header stores the local path, the remote path, the creation time and the key's `check` value. So `apply` needs only the file, and it refuses to run if the key file has changed since.
+- The header also stores `kdf: <iterations> <kdfSalt hex>` (not secret), so `apply` uses the same salt when the remote folder was empty at planning time, plus one `exclude:` line per pattern and `WARNING:` lines.
 - **Editing:** the user may delete a line or put `#` in front of it to skip that action. Changing a line is not allowed; `apply` reports it with its line number and stops.
 
 ```
