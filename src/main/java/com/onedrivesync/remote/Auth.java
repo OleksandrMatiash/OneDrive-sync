@@ -36,6 +36,8 @@ public final class Auth {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final String clientId;
+    /** Only for app registrations of the "Web" platform; null for a public client (recommended). */
+    private final String clientSecret;
     private final String tenantId;
     private final AuthPrompter prompter;
     private final HttpClient http = HttpClient.newHttpClient();
@@ -44,10 +46,29 @@ public final class Auth {
     private String refreshToken;
     private Instant expiresAt = Instant.EPOCH;
 
-    public Auth(String clientId, String tenantId, AuthPrompter prompter) {
+    /** Default redirect URI: a loopback address on a free port, which Entra accepts for {@code http://localhost}. */
+    public static final String DEFAULT_REDIRECT_URI = "http://localhost";
+
+    private final URI redirectUri;
+
+    /**
+     * @param redirectUri must match the app registration exactly. It must point to localhost or
+     *                    127.0.0.1; the local server listens on its port (a free port if none is given)
+     *                    and answers on its path, e.g. {@code http://localhost:8080/callback}.
+     *                    {@code null} means {@link #DEFAULT_REDIRECT_URI}.
+     */
+    public Auth(String clientId, String clientSecret, String tenantId, String redirectUri, AuthPrompter prompter) {
         this.clientId = clientId;
+        this.clientSecret = clientSecret;
         this.tenantId = tenantId;
         this.prompter = prompter;
+        this.redirectUri = URI.create(redirectUri == null ? DEFAULT_REDIRECT_URI : redirectUri);
+        String host = this.redirectUri.getHost();
+        if (!"http".equals(this.redirectUri.getScheme())
+                || host == null || !(host.equals("localhost") || host.equals("127.0.0.1"))) {
+            throw new IllegalArgumentException(
+                    "redirectUri must be an http://localhost or http://127.0.0.1 address: " + redirectUri);
+        }
     }
 
     /** Returns a valid access token, logging in on first use and refreshing silently afterwards. */
@@ -70,8 +91,16 @@ public final class Auth {
         String state = randomUrlSafe(16);
 
         CompletableFuture<Map<String, String>> result = new CompletableFuture<>();
-        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.createContext("/", exchange -> {
+        int port = Math.max(redirectUri.getPort(), 0);
+        String path = redirectUri.getPath() == null || redirectUri.getPath().isEmpty() ? "/" : redirectUri.getPath();
+        HttpServer server;
+        try {
+            server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+        } catch (java.net.BindException e) {
+            throw new IOException("Cannot listen on port " + port + " for the login redirect (" + redirectUri
+                    + "): " + e.getMessage(), e);
+        }
+        server.createContext(path, exchange -> {
             Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
             boolean relevant = params.containsKey("code") || params.containsKey("error");
             String body = relevant
@@ -88,7 +117,10 @@ public final class Auth {
         });
         server.start();
         try {
-            String redirect = "http://localhost:" + server.getAddress().getPort();
+            String redirect = redirectUri.getPort() >= 0
+                    ? redirectUri.toString()
+                    : "http://" + redirectUri.getHost() + ":" + server.getAddress().getPort()
+                            + (redirectUri.getPath() == null ? "" : redirectUri.getPath());
             URI url = URI.create(authority() + "authorize?" + form(Map.of(
                     "client_id", clientId,
                     "response_type", "code",
@@ -137,9 +169,13 @@ public final class Auth {
     }
 
     private void requestToken(Map<String, String> params) throws IOException {
+        Map<String, String> body = new HashMap<>(params);
+        if (clientSecret != null) {
+            body.put("client_secret", clientSecret);
+        }
         HttpRequest req = HttpRequest.newBuilder(URI.create(authority() + "token"))
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(HttpRequest.BodyPublishers.ofString(form(params)))
+                .POST(HttpRequest.BodyPublishers.ofString(form(body)))
                 .build();
         try {
             HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());

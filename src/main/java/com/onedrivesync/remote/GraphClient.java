@@ -68,8 +68,21 @@ public final class GraphClient {
         }
     }
 
+    /** A failed login: never retried, or the user would be sent to the browser again and again. */
+    private static final class LoginFailure extends IOException {
+        LoginFailure(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
     private HttpRequest.Builder authorized(String url) throws IOException {
-        return HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + tokens.accessToken());
+        String token;
+        try {
+            token = tokens.accessToken();
+        } catch (IOException e) {
+            throw new LoginFailure(e);
+        }
+        return HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + token);
     }
 
     private <T> HttpResponse<T> send(RequestFactory request, HttpResponse.BodyHandler<T> handler) throws IOException {
@@ -89,7 +102,7 @@ public final class GraphClient {
                 }
                 sleep(wait);
             } catch (IOException e) {
-                if (attempt == MAX_ATTEMPTS) {
+                if (e instanceof LoginFailure || attempt == MAX_ATTEMPTS) {
                     throw e;
                 }
                 sleep(backoffMs);

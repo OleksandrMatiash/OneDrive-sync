@@ -62,7 +62,7 @@ OneDriveSync init
 Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the only command that writes to OneDrive). There is no combined `sync` command. To sync several folders, run `plan` / `apply` once per folder pair.
 
 - **`init`** creates `OneDriveSync.key` in the application folder with a strong random passphrase and reminds the user to back it up. It refuses to overwrite an existing key file. It touches nothing in OneDrive: the first `apply` creates the remote folder, generates the salt and uploads `Recover.java`.
-  It also creates a template `OneDriveSync.properties` (`clientId`, `tenantId`) for the Entra ID app registration; `ONEDRIVESYNC_CLIENT_ID` / `ONEDRIVESYNC_TENANT_ID` override it. The application folder is the jar's folder, or `ONEDRIVESYNC_HOME`.
+  It also creates a template `OneDriveSync.properties` (`clientId`, `tenantId`) for the Entra ID app registration; `ONEDRIVESYNC_CLIENT_ID` / `ONEDRIVESYNC_TENANT_ID` override it. The application folder (where `OneDriveSync.key` and `OneDriveSync.properties` live) is the folder the program is run from, or `ONEDRIVESYNC_HOME` if set.
 - **`plan`** scans both sides, computes the plan (§8) and writes it to a plan file (§8a). It changes nothing.
 - **`--exclude <pattern>`** (repeatable) skips files or folders during `plan`.
   - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
@@ -74,8 +74,8 @@ Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the 
 
 ## 4. Authentication
 
-- **Flow:** OAuth 2.0 authorization code with **PKCE**, as a public client. No client secret is used.
-- **Entra ID app registration:** platform "Mobile and desktop applications", redirect URI `http://localhost` (Entra accepts any port).
+- **Flow:** OAuth 2.0 authorization code with **PKCE**, as a public client. No client secret is needed. If the app registration is of the "Web" platform (a confidential client), Entra insists on a secret: an optional `clientSecret` property (or `ONEDRIVESYNC_CLIENT_SECRET`) is then sent with the token requests. The public-client registration is recommended, because it keeps no secret on disk.
+- **Entra ID app registration:** platform "Mobile and desktop applications", redirect URI `http://localhost` (Entra accepts any port for this exact value). If the registration uses another URI (for example under the "Web" platform, or with a path), set `redirectUri` in `OneDriveSync.properties` (or `ONEDRIVESYNC_REDIRECT_URI`), e.g. `http://localhost:8080/callback`. It must match the registration exactly and point to `localhost` or `127.0.0.1`. The local server listens on that port and path; if no port is given it picks a free one.
 - **Steps:**
   1. Start the JDK's `com.sun.net.httpserver.HttpServer` on a free port.
   2. Open the browser with `Desktop.browse` at `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize`.

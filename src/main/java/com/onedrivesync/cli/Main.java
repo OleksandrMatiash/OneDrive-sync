@@ -29,6 +29,7 @@ import java.util.Set;
 
 public final class Main {
 
+    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar init
     private static final String USAGE = """
             Usage:
               OneDriveSync init
@@ -148,7 +149,7 @@ public final class Main {
                         + " or set ONEDRIVESYNC_CLIENT_ID.");
                 return 1;
             }
-            Auth auth = new Auth(clientId, settings.tenantId(), Main::showLogin);
+            Auth auth = new Auth(clientId, settings.clientSecret(), settings.tenantId(), settings.redirectUri(), Main::showLogin);
             store = new GraphStore(new GraphClient(auth::accessToken));
         }
 
