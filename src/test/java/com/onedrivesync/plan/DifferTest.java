@@ -5,6 +5,7 @@ import com.onedrivesync.model.Entries.FileEntry;
 import com.onedrivesync.plan.Action.Delete;
 import com.onedrivesync.plan.Action.DeleteFolder;
 import com.onedrivesync.plan.Action.Move;
+import com.onedrivesync.plan.Action.MoveFolder;
 import com.onedrivesync.plan.Action.Update;
 import com.onedrivesync.plan.Action.Upload;
 import com.onedrivesync.remote.RemoteScanner;
@@ -72,9 +73,55 @@ class DifferTest {
     }
 
     @Test
-    void uniqueMatchBecomesMove() {
+    void uniqueMatchInTheSameFolderBecomesFileMove() {
+        var actions = Differ.diff(files(f("D/new.bin", 5000, T1), f("D/keep.txt", 1, T1)),
+                remote(f("D/old.bin", 5000, T1), f("D/keep.txt", 1, T1)));
+        assertEquals(List.of(new Move("D/old.bin", "D/new.bin", 5000, T1)), actions);
+    }
+
+    @Test
+    void fileMovedIntoAnotherFolderLeavingTheFolderEmptyIsAFolderMove() {
         var actions = Differ.diff(files(f("B/pic.jpg", 5000, T1)), remote(f("A/pic.jpg", 5000, T1)));
-        assertEquals(List.of(new Move("A/pic.jpg", "B/pic.jpg", 5000, T1), new DeleteFolder("A", 0, List.of())), actions);
+        assertEquals(List.of(new MoveFolder("A", "B", 1, 5000)), actions);
+    }
+
+    @Test
+    void renamedFolderIsOneFolderMoveEvenWithTinyFilesAndSubfolders() {
+        var actions = Differ.diff(
+                files(f("New/a.bin", 5000, T1), f("New/tiny.txt", 10, T1), f("New/sub/c.txt", 20, T2)),
+                remote(f("Old/a.bin", 5000, T1), f("Old/tiny.txt", 10, T1), f("Old/sub/c.txt", 20, T2)));
+        assertEquals(List.of(new MoveFolder("Old", "New", 3, 5030)), actions);
+    }
+
+    @Test
+    void folderMovedUnderANewParentIsOneFolderMove() {
+        var actions = Differ.diff(files(f("Archive/Old/a.bin", 5000, T1), f("Archive/Old/b.txt", 7, T1)),
+                remote(f("Old/a.bin", 5000, T1), f("Old/b.txt", 7, T1)));
+        assertEquals(List.of(new MoveFolder("Old", "Archive/Old", 2, 5007)), actions);
+    }
+
+    @Test
+    void renamedFolderWithExtraNewFileStillMovesAndUploadsTheNewFile() {
+        var actions = Differ.diff(files(f("New/a.bin", 5000, T1), f("New/extra.txt", 3, T2)),
+                remote(f("Old/a.bin", 5000, T1)));
+        assertEquals(List.of(new MoveFolder("Old", "New", 1, 5000), new Upload("New/extra.txt", 3, T2)), actions);
+    }
+
+    @Test
+    void folderWithADifferentOrExtraRemoteFileIsNotRenamedAsAWhole() {
+        // Old/extra.txt has no counterpart in the new folder, so the folder cannot simply be renamed
+        var actions = Differ.diff(files(f("New/a.bin", 5000, T1)),
+                remote(f("Old/a.bin", 5000, T1), f("Old/extra.txt", 3, T1)));
+        assertTrue(actions.stream().noneMatch(a -> a instanceof MoveFolder), actions.toString());
+        assertTrue(actions.contains(new Move("Old/a.bin", "New/a.bin", 5000, T1)), actions.toString());
+        assertTrue(actions.stream().anyMatch(a -> a instanceof DeleteFolder d && d.path().equals("Old")),
+                actions.toString());
+    }
+
+    @Test
+    void renamingTheExtensionIsStillAMove() {
+        var actions = Differ.diff(files(f("cert.cer2", 1500, T1)), remote(f("cert.cer", 1500, T1)));
+        assertEquals(List.of(new Move("cert.cer", "cert.cer2", 1500, T1)), actions);
     }
 
     @Test

@@ -45,6 +45,52 @@ public final class GraphClient {
         return JSON.readTree(resp.body());
     }
 
+    /** Status, body and Location header of a response. */
+    public record Reply(int status, String body, String location) {
+
+        public boolean ok() {
+            return status / 100 == 2;
+        }
+
+        /** The body as JSON, or {@code null} if it is empty. */
+        public JsonNode json() throws IOException {
+            return body == null || body.isBlank() ? null : JSON.readTree(body);
+        }
+
+        public IOException error(String what) {
+            String text = body == null ? "" : body;
+            return new IOException(what + " failed: HTTP " + status
+                    + (text.isBlank() ? "" : " - " + text.substring(0, Math.min(300, text.length()))));
+        }
+    }
+
+    /** JSON body for a request. */
+    public static byte[] jsonBytes(Object value) throws IOException {
+        return JSON.writeValueAsBytes(value);
+    }
+
+    /**
+     * Sends any request, with retries on throttling. Non-2xx answers are returned, not thrown, so
+     * callers can treat 404 or 409 specially.
+     *
+     * @param authorize false for pre-authenticated URLs (upload sessions)
+     */
+    public Reply request(String method, String url, byte[] body, String contentType,
+                         java.util.Map<String, String> headers, boolean authorize) throws IOException {
+        HttpResponse<String> resp = send(() -> {
+            HttpRequest.Builder b = authorize ? authorized(url) : HttpRequest.newBuilder(URI.create(url));
+            if (contentType != null) {
+                b.header("Content-Type", contentType);
+            }
+            headers.forEach(b::header);
+            b.timeout(Duration.ofMinutes(10));
+            return b.method(method, body == null
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofByteArray(body)).build();
+        }, HttpResponse.BodyHandlers.ofString());
+        return new Reply(resp.statusCode(), resp.body(), resp.headers().firstValue("Location").orElse(null));
+    }
+
     /**
      * Reads a byte range of a file's content. Graph answers with a redirect to a pre-authenticated
      * download URL, which must be requested without the Authorization header.

@@ -4,12 +4,15 @@ import com.onedrivesync.crypto.FileHeader;
 import com.onedrivesync.crypto.KeySet;
 import com.onedrivesync.crypto.NameCipher;
 import com.onedrivesync.crypto.PasswordProvider;
+import com.onedrivesync.exec.ExecutionResult;
+import com.onedrivesync.exec.Executor;
 import com.onedrivesync.local.ExcludeMatcher;
 import com.onedrivesync.local.LocalScanner;
 import com.onedrivesync.model.Entries.FileEntry;
 import com.onedrivesync.model.NameCodec;
 import com.onedrivesync.plan.Action;
 import com.onedrivesync.plan.Differ;
+import com.onedrivesync.plan.ParsedPlan;
 import com.onedrivesync.plan.PlanOptions;
 import com.onedrivesync.plan.SyncPlan;
 import com.onedrivesync.remote.RemoteScanner;
@@ -23,12 +26,15 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
-/** Entry point of the core for the {@code plan} phase. */
+/** Entry point of the core for the {@code plan} and {@code apply} phases. */
 public final class SyncService {
 
     public static final int DEFAULT_KDF_ITERATIONS = 600_000;
@@ -51,10 +57,21 @@ public final class SyncService {
         this.newKdfIterations = newKdfIterations;
     }
 
-    public SyncPlan plan(Path localRoot, String remotePath, PlanOptions options, ProgressListener listener)
-            throws IOException {
+    /** Both sides scanned, with the keys that belong to the remote data. */
+    private record Scan(KeySet keys, int iterations, byte[] kdfSalt, NameCodec codec,
+                        Map<String, FileEntry> local, RemoteScanner.Snapshot snapshot) {
+    }
+
+    /**
+     * Scans both sides and checks the passphrase against the remote data.
+     *
+     * @param fixedSalt when not null (apply), the salt and iterations the plan was made with: remote
+     *                  data created with a different salt means the plan is stale
+     */
+    private Scan scan(Path localRoot, String remotePath, List<String> excludePatterns, int fixedIterations,
+                      byte[] fixedSalt, ProgressListener listener) throws IOException {
         String passphrase = passwords.passphrase();
-        ExcludeMatcher excludes = new ExcludeMatcher(options.excludes());
+        ExcludeMatcher excludes = new ExcludeMatcher(excludePatterns);
 
         listener.info("Scanning local folder " + localRoot + " ...");
         CompletableFuture<Map<String, FileEntry>> localFuture = CompletableFuture.supplyAsync(() -> {
@@ -86,6 +103,14 @@ public final class SyncService {
             if (!Arrays.equals(keys.check(), header.check())) {
                 throw new WrongPassphraseException();
             }
+            if (fixedSalt != null && (iterations != fixedIterations || !Arrays.equals(kdfSalt, fixedSalt))) {
+                throw new IOException("The data in OneDrive was created with a different salt than the plan "
+                        + "expects (the plan was made while the folder was empty). Run plan again.");
+            }
+        } else if (fixedSalt != null) {
+            iterations = fixedIterations;
+            kdfSalt = fixedSalt;
+            keys = KeySet.derive(passphrase, kdfSalt, iterations);
         } else {
             iterations = newKdfIterations;
             kdfSalt = new byte[FileHeader.SALT_LENGTH];
@@ -107,8 +132,14 @@ public final class SyncService {
             throw e;
         }
         listener.info("Local files: " + local.size() + ", remote files: " + snapshot.files().size());
+        return new Scan(keys, iterations, kdfSalt, codec, local, snapshot);
+    }
 
-        List<Action> actions = new ArrayList<>(Differ.diff(local, snapshot));
+    public SyncPlan plan(Path localRoot, String remotePath, PlanOptions options, ProgressListener listener)
+            throws IOException {
+        Scan scan = scan(localRoot, remotePath, options.excludes(), 0, null, listener);
+
+        List<Action> actions = new ArrayList<>(Differ.diff(scan.local(), scan.snapshot()));
         actions.removeIf(a -> !options.allows(a.type()));
 
         List<String> warnings = new ArrayList<>();
@@ -120,7 +151,7 @@ public final class SyncService {
                 deleted += f.files().size();
             }
         }
-        int remoteCount = snapshot.files().size();
+        int remoteCount = scan.snapshot().files().size();
         if (deleted > 0 && deleted * 100 > (long) MASS_DELETE_PERCENT * remoteCount) {
             warnings.add("The plan deletes " + deleted + " of " + remoteCount + " remote files ("
                     + (deleted * 100 / remoteCount) + "%). Check that the local and OneDrive paths are correct "
@@ -129,6 +160,96 @@ public final class SyncService {
 
         return new SyncPlan(localRoot.toAbsolutePath().normalize().toString(), remotePath,
                 LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS), options.excludes(),
-                iterations, kdfSalt, keys.check(), List.copyOf(actions), List.copyOf(warnings));
+                scan.iterations(), scan.kdfSalt(), scan.keys().check(), List.copyOf(actions), List.copyOf(warnings));
+    }
+
+    /**
+     * What {@code apply} is about to do: the plan file's actions that are still valid after a fresh scan.
+     */
+    public static final class ApplyPreview {
+        private final List<Action> toRun;
+        private final List<String> skipped;
+        private final int notInPlan;
+        private final Path localRoot;
+        private final String remotePath;
+        private final Scan scan;
+
+        private ApplyPreview(List<Action> toRun, List<String> skipped, int notInPlan, Path localRoot,
+                             String remotePath, Scan scan) {
+            this.toRun = toRun;
+            this.skipped = skipped;
+            this.notInPlan = notInPlan;
+            this.localRoot = localRoot;
+            this.remotePath = remotePath;
+            this.scan = scan;
+        }
+
+        /** Fresh actions (with current sizes and timestamps) that are in the plan file and still valid. */
+        public List<Action> toRun() {
+            return toRun;
+        }
+
+        /** Plan file lines that will not run, each with the reason. */
+        public List<String> skipped() {
+            return skipped;
+        }
+
+        /** Actions in the fresh plan that are not in the plan file (new changes, or lines the user removed). */
+        public int notInPlan() {
+            return notInPlan;
+        }
+
+        public Path localRoot() {
+            return localRoot;
+        }
+    }
+
+    /**
+     * Validates the plan against the key, scans both sides again and decides which of the plan file's
+     * actions can still run (ARCHITECTURE.md section 8a). Changes nothing.
+     */
+    public ApplyPreview prepareApply(ParsedPlan plan, ProgressListener listener) throws IOException {
+        KeySet planKeys = KeySet.derive(passwords.passphrase(), plan.kdfSalt(), plan.kdfIterations());
+        if (!Arrays.equals(planKeys.check(), plan.check())) {
+            throw new IOException("The key file has changed since the plan was made. Run plan again.");
+        }
+        Path localRoot = Path.of(plan.localRoot());
+        Scan scan = scan(localRoot, plan.remotePath(), plan.excludes(), plan.kdfIterations(), plan.kdfSalt(), listener);
+
+        List<Action> fresh = Differ.diff(scan.local(), scan.snapshot());
+        Map<String, Action> byFullKey = new HashMap<>();
+        Set<String> identities = new HashSet<>();
+        for (Action a : fresh) {
+            ParsedPlan.Entry e = ParsedPlan.entryOf(a);
+            byFullKey.put(e.fullKey(), a);
+            identities.add(e.identity());
+        }
+
+        List<Action> toRun = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (ParsedPlan.Entry e : plan.entries()) {
+            String text = e.text().replace('\t', ' ');
+            Action match = byFullKey.get(e.fullKey());
+            if (match != null) {
+                if (seen.add(e.fullKey())) {
+                    toRun.add(match);
+                }
+            } else if (identities.contains(e.identity())) {
+                skipped.add("Line " + e.line() + ": changed since the plan was made: " + text);
+            } else {
+                skipped.add("Line " + e.line() + ": no longer needed: " + text);
+            }
+        }
+        return new ApplyPreview(toRun, skipped, fresh.size() - toRun.size(), localRoot, plan.remotePath(), scan);
+    }
+
+    /** Runs the actions of a preview that the user has approved. */
+    public ExecutionResult execute(ApplyPreview preview, int threads, ProgressListener listener,
+                                   CancellationToken token) throws IOException {
+        Scan s = preview.scan;
+        Executor executor = new Executor(remote, preview.localRoot, preview.remotePath, s.keys(), s.iterations(),
+                s.kdfSalt(), s.codec(), s.snapshot(), listener);
+        return executor.execute(preview.toRun, threads, token);
     }
 }

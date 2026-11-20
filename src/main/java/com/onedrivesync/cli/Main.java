@@ -1,10 +1,13 @@
 package com.onedrivesync.cli;
 
+import com.onedrivesync.CancellationToken;
 import com.onedrivesync.ProgressListener;
 import com.onedrivesync.SyncService;
 import com.onedrivesync.WrongPassphraseException;
 import com.onedrivesync.crypto.KeyFile;
+import com.onedrivesync.exec.ExecutionResult;
 import com.onedrivesync.plan.Action;
+import com.onedrivesync.plan.ParsedPlan;
 import com.onedrivesync.plan.PlanFile;
 import com.onedrivesync.plan.PlanOptions;
 import com.onedrivesync.plan.SyncPlan;
@@ -15,7 +18,9 @@ import com.onedrivesync.remote.LocalFolderStore;
 import com.onedrivesync.remote.RemoteStore;
 
 import java.awt.Desktop;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
@@ -30,12 +35,15 @@ import java.util.Set;
 public final class Main {
 
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar init
+    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar plan d:\_OneDrive_ test
+    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar apply OneDriveSync-plan-2026-11-20_17-29-03.txt
     private static final String USAGE = """
             Usage:
               OneDriveSync init
               OneDriveSync plan <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob]...
                                 [--no-delete] [--only upload,update,move,delete]
-              OneDriveSync apply|restore|verify ...   (not implemented yet)
+              OneDriveSync apply [<plan.txt>] [--threads N]   (asks for the plan file if omitted)
+              OneDriveSync restore|verify ...   (not implemented yet)
             """;
 
     private Main() {
@@ -60,6 +68,7 @@ public final class Main {
                 case "plan":
                     return plan(settings, List.of(args).subList(1, args.length), out, err);
                 case "apply":
+                    return apply(settings, List.of(args).subList(1, args.length), out, err);
                 case "restore":
                 case "verify":
                     err.println("The '" + args[0] + "' command is not implemented yet.");
@@ -139,31 +148,11 @@ public final class Main {
             return 1;
         }
 
-        RemoteStore store;
-        if (localRemote != null) {
-            store = new LocalFolderStore(Path.of(localRemote));
-        } else {
-            String clientId = settings.clientId();
-            if (clientId == null) {
-                err.println("Error: clientId is not set. Fill it in " + settings.propertiesPath()
-                        + " or set ONEDRIVESYNC_CLIENT_ID.");
-                return 1;
-            }
-            Auth auth = new Auth(clientId, settings.clientSecret(), settings.tenantId(), settings.redirectUri(), Main::showLogin);
-            store = new GraphStore(new GraphClient(auth::accessToken));
+        RemoteStore store = openStore(settings, localRemote, err);
+        if (store == null) {
+            return 1;
         }
-
-        ProgressListener listener = new ProgressListener() {
-            @Override
-            public void info(String message) {
-                out.println(message);
-            }
-
-            @Override
-            public void warn(String message) {
-                err.println("Warning: " + message);
-            }
-        };
+        ProgressListener listener = listener(out, err);
 
         KeyFile key = new KeyFile(keyPath);
         SyncService service = new SyncService(key, store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
@@ -184,6 +173,169 @@ public final class Main {
             out.println("Review it (delete a line or put # in front of it to skip it), then run apply.");
         }
         return 0;
+    }
+
+    /** The OneDrive store, or a local folder when {@code localRemote} is given (testing). Null after an error. */
+    private static RemoteStore openStore(AppSettings settings, String localRemote, PrintStream err) {
+        if (localRemote != null) {
+            return new LocalFolderStore(Path.of(localRemote));
+        }
+        String clientId = settings.clientId();
+        if (clientId == null) {
+            err.println("Error: clientId is not set. Fill it in " + settings.propertiesPath()
+                    + " or set ONEDRIVESYNC_CLIENT_ID.");
+            return null;
+        }
+        Auth auth = new Auth(clientId, settings.clientSecret(), settings.tenantId(), settings.redirectUri(),
+                Main::showLogin);
+        return new GraphStore(new GraphClient(auth::accessToken));
+    }
+
+    private static ProgressListener listener(PrintStream out, PrintStream err) {
+        return new ProgressListener() {
+            @Override
+            public void info(String message) {
+                out.println(message);
+            }
+
+            @Override
+            public void warn(String message) {
+                err.println("Warning: " + message);
+            }
+        };
+    }
+
+    private static int apply(AppSettings settings, List<String> args, PrintStream out, PrintStream err)
+            throws IOException {
+        List<String> positional = new ArrayList<>();
+        String localRemote = null;
+        int threads = 4;
+        for (int i = 0; i < args.size(); i++) {
+            String a = args.get(i);
+            switch (a) {
+                case "--threads" -> {
+                    String v = value(args, ++i, a);
+                    try {
+                        threads = Integer.parseInt(v);
+                    } catch (NumberFormatException e) {
+                        throw new UsageException("--threads needs a number");
+                    }
+                    if (threads < 1 || threads > 16) {
+                        throw new UsageException("--threads must be between 1 and 16");
+                    }
+                }
+                case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
+                default -> {
+                    if (a.startsWith("--")) {
+                        throw new UsageException("Unknown option " + a);
+                    }
+                    positional.add(a);
+                }
+            }
+        }
+        if (positional.size() > 1) {
+            throw new UsageException("apply takes at most one plan file");
+        }
+        Path keyPath = settings.keyPath();
+        if (!Files.isRegularFile(keyPath)) {
+            err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
+            return 1;
+        }
+        BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String planPath;
+        if (positional.isEmpty()) {
+            String newest = newestPlanFile();
+            out.print("Plan file" + (newest != null ? " [" + newest + "]" : "") + ": ");
+            out.flush();
+            String line = stdin.readLine();
+            planPath = unquote(line == null ? "" : line.trim());
+            if (planPath.isEmpty()) {
+                planPath = newest;
+            }
+            if (planPath == null) {
+                err.println("Error: no plan file given.");
+                return 1;
+            }
+        } else {
+            planPath = positional.get(0);
+        }
+        ParsedPlan plan = PlanFile.read(Path.of(planPath));
+        RemoteStore store = openStore(settings, localRemote, err);
+        if (store == null) {
+            return 1;
+        }
+        ProgressListener listener = listener(out, err);
+        SyncService service = new SyncService(new KeyFile(keyPath), store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
+
+        SyncService.ApplyPreview preview = service.prepareApply(plan, listener);
+
+        out.println();
+        for (String s : preview.skipped()) {
+            out.println("Skipped - " + s);
+        }
+        if (preview.notInPlan() > 0) {
+            out.println(preview.notInPlan() + " change(s) are not in the plan file (new changes, or lines you removed)."
+                    + " Run plan again to see them.");
+        }
+        List<Action> toRun = preview.toRun();
+        if (toRun.isEmpty()) {
+            out.println("Nothing to do.");
+            return 0;
+        }
+        out.printf("Will run: %d move, %d upload, %d update, %d delete%n", count(toRun, Action.Type.MOVE),
+                count(toRun, Action.Type.UPLOAD), count(toRun, Action.Type.UPDATE), count(toRun, Action.Type.DELETE));
+        out.print("Apply these changes to OneDrive [" + plan.remotePath() + "]? [y/N] ");
+        out.flush();
+        String answer = stdin.readLine();
+        if (answer == null || !(answer.trim().equalsIgnoreCase("y") || answer.trim().equalsIgnoreCase("yes"))) {
+            out.println("Cancelled. Nothing was changed.");
+            return 0;
+        }
+
+        CancellationToken token = new CancellationToken();
+        Runtime.getRuntime().addShutdownHook(new Thread(token::cancel));
+        ExecutionResult result = service.execute(preview, threads, listener, token);
+
+        out.println();
+        out.printf("Done: %d completed, %d skipped, %d failed, %s uploaded%n", result.done(), result.skipped(),
+                result.failures().size(), PlanFile.humanSize(result.bytesUploaded()));
+        for (String f : result.failures()) {
+            err.println("FAILED " + f);
+        }
+        if (result.cancelled()) {
+            out.println("The run was cancelled; run plan and apply again to finish.");
+        } else if (!result.success()) {
+            out.println("Some actions failed. Run plan and apply again to retry them.");
+        }
+        return result.success() ? 0 : 1;
+    }
+
+    /** The most recent {@code OneDriveSync-plan-*.txt} in the current folder (names sort by date), or null. */
+    private static String newestPlanFile() {
+        String newest = null;
+        try (var files = Files.newDirectoryStream(Path.of("").toAbsolutePath(), "OneDriveSync-plan-*.txt")) {
+            for (Path p : files) {
+                String name = p.getFileName().toString();
+                if (newest == null || name.compareTo(newest) > 0) {
+                    newest = name;
+                }
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return newest;
+    }
+
+    /** Removes the quotes that Windows adds when a file is dragged into a terminal. */
+    private static String unquote(String s) {
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
+    }
+
+    private static long count(List<Action> actions, Action.Type type) {
+        return actions.stream().filter(a -> a.type() == type).count();
     }
 
     private static String value(List<String> args, int index, String option) {

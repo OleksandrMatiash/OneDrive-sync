@@ -101,17 +101,16 @@ class SyncServiceTest {
         assertEquals(1, plan.count(Action.Type.MOVE));
         assertEquals(1, plan.count(Action.Type.UPDATE));
         assertEquals(0, plan.count(Action.Type.UPLOAD));
-        assertEquals(2, plan.count(Action.Type.DELETE));
-        assertTrue(plan.actions().contains(new Action.Move("old/c.bin", "new/c.bin", 2048,
-                stampOf(local().resolve("new/c.bin")))));
+        assertEquals(1, plan.count(Action.Type.DELETE));
+        // the folder "old" only holds c.bin, which now lives in "new": the folder is renamed as a whole
+        assertTrue(plan.actions().contains(new Action.MoveFolder("old", "new", 1, 2048)));
         assertTrue(plan.actions().stream().anyMatch(a -> a instanceof Action.DeleteFolder f && f.path().equals("stale")
                 && f.files().size() == 2));
-        assertTrue(plan.actions().stream().anyMatch(a -> a instanceof Action.DeleteFolder f && f.path().equals("old")));
         assertFalse(plan.warnings().isEmpty(), "40% of remote files are deleted");
 
         String text = PlanFile.render(plan);
         assertTrue(text.contains("## MOVE (1)"));
-        assertTrue(text.contains("move\told/c.bin\t-> new/c.bin\t2.0 KB"));
+        assertTrue(text.contains("move-folder\told/\t-> new/\t1 files, 2.0 KB"));
         assertTrue(text.contains("delete-folder\tstale/\t2 files"));
         assertTrue(text.contains("#   stale/sub/y.txt"));
         assertTrue(text.contains("# check:   "));

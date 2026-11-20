@@ -44,7 +44,7 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 | `model` | `LocalEntry`, `RemoteEntry`, `RemoteName` (parse and format of the encoded name) |
 | `local` | `LocalScanner` |
 | `remote` | `GraphClient` (retries, throttling), `Auth`, `RemoteScanner`, and the `RemoteStore` interface |
-| `plan` | `Differ`, `SyncPlan`, `Action` (a sealed interface: `Upload`, `Update`, `Move`, `Delete`, `DeleteFolder`) |
+| `plan` | `Differ`, `SyncPlan`, `Action` (a sealed interface: `Upload`, `Update`, `Move`, `MoveFolder`, `Delete`, `DeleteFolder`) |
 | `exec` | `Executor`: ordering, the parallel transfer pool, progress |
 
 `RemoteStore` has two implementations: Microsoft Graph, and a local folder. The local-folder one lets the whole pipeline be tested offline.
@@ -53,7 +53,7 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 
 ```
 OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,delete]
-OneDriveSync apply   <plan.txt> [--threads N]
+OneDriveSync apply   [<plan.txt>] [--threads N]
 OneDriveSync restore <oneDrivePath> <localPath>
 OneDriveSync verify  <localPath> <oneDrivePath> [--sample N] [--path sub]
 OneDriveSync init
@@ -68,7 +68,9 @@ Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the 
   - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
   - Excluded paths are ignored **on both sides**: they are never uploaded, and copies already in OneDrive are never deleted or moved.
   - The plan file header records the patterns, and `apply` uses the same ones for its fresh scan.
-- **`apply`** reads the plan file, does a **fresh scan** of both sides, and runs only the actions that are both in the file and in the fresh plan (§8a). It shows a summary and asks `[y/N]` before running anything.
+- **`apply`** reads the plan file, does a **fresh scan** of both sides, and runs only the actions that are both in the file and in the fresh plan (§8a). It shows a summary and asks `[y/N]` before running anything. If no plan file is given, it asks for one in the console, offering the newest `OneDriveSync-plan-*.txt` of the current folder as the default (press Enter to accept; surrounding quotes from a dragged file are removed). `--threads N` (1–16, default 4) sets the number of parallel transfers. Individual failures are reported at the end and do not stop the other actions; the exit code is 1 if anything failed or the run was cancelled (Ctrl-C starts nothing new).
+  - It refuses to run if the key file no longer matches the plan's `check`, or if the OneDrive data was created with a different salt than the plan expects (the plan was made while the folder was empty and another run initialised it since): run `plan` again.
+  - **`Recover.java` is not uploaded yet.** That step is added together with the recovery tool (§9).
 - **`plan`, `apply`, `restore` and `verify`** never create a missing key file; they stop with an error that suggests `init`.
 - **`verify`** is read-only. It downloads and decrypts the remote files that the plan would consider up to date and compares them byte by byte with the local files. It reports corrupted or undecryptable files, size mismatches, content that differs despite matching size and timestamp, and pending changes. `--sample N` checks N random files; `--path <sub>` checks one subfolder.
 
@@ -177,7 +179,9 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 
 1. **On both sides**, size or timestamp string differs → `Update`.
 2. **Local only** → candidate `Upload`. **Remote only** → candidate `Delete`.
-3. **Move or rename detection.** Match deletion candidates to upload candidates by `(size, timestamp, extension)`. When the match is unique and the file isn't tiny, emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete. Optionally collapse a whole folder's moves into one folder move.
+3. **Move or rename detection.**
+   - **Folders first.** A remote folder whose files are *all* deleted remotely and reappear, with the same relative path, size and timestamp (tiny files included), under one new folder that doesn't exist remotely is a `MoveFolder`: one PATCH of the folder's `name` and `parentReference`. It replaces all the file moves, uploads and deletes the rename would otherwise cause. The topmost matching folder wins. New files that were also added to the renamed folder are still uploaded. If anything in the folder doesn't match (an extra remote file, a changed file), the folder is not renamed as a whole and the file-level rules below apply.
+   - **Files.** Match the remaining deletion candidates to upload candidates by `(size, timestamp)`; the extension may differ, so changing it is still a rename. When the match is unique and the file isn't tiny (≥ 1 KiB), emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete.
 4. **Collapsing deletes.** A remote folder with no local counterpart becomes one `DeleteFolder` for its topmost level.
 5. **Safety.** Warn loudly when the plan deletes more than X % of the remote files (wrong path, unmounted drive). Deleted items go to the OneDrive recycle bin.
 
@@ -201,6 +205,7 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 # Delete a line or put # in front of it to skip that action. Don't edit the lines themselves.
 ## MOVE (1)
 move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB
+move-folder	Docs/Old/	-> Docs/New/	14 files, 23 MB
 ## UPLOAD (1, 2.4 MB)
 upload	Docs/report.pdf	2.4 MB
 ## UPDATE (1)
@@ -247,7 +252,7 @@ delete-folder	Old/Drafts/	14 files, 23 MB
 ## 10. Execution
 
 ### Order
-Moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source.
+Folder moves → file moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file or folder out of it failed.
 
 ### Crash safety
 - **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.
@@ -262,8 +267,8 @@ Moves → uploads → updates → deletes → folder deletes. A move always runs
 | Local scan | `Files.walkFileTree` (on Windows, attributes come with the directory listing). Exclusions: `Thumbs.db`, `desktop.ini`, `~$*`, the key file, and `--exclude` globs. |
 | Remote scan | On Business, delta queries have historically worked only on the drive root. Default: a recursive `children` listing, 8 folders in parallel, with `$select=id,name,size,folder,parentReference`. Optional: a root delta with a cached `deltaLink`. Verify which works on the target tenant. |
 | Transfers | A pool of 4–6 parallel transfers. Files under 4 MiB use a single `PUT`; larger ones use an upload session with ~10 MiB fragments (a multiple of 320 KiB). |
-| Folders | A path-based `PUT /root:/a/b/c/file:/content` creates missing parent folders automatically. |
-| Small operations | Moves and deletes go through `$batch`, 20 requests per batch. |
+| Folders | Parent folders are created explicitly (one `POST children` per missing level, remembered for the run), and files are then uploaded by parent id: `PUT /items/{parentId}:/{name}:/content`. |
+| Small operations | Moves, renames and deletes are single requests that run on the same parallel pool. (`$batch`, 20 requests per call, is a possible later optimisation.) |
 | Throttling | Honor `Retry-After` on 429 and 503, with exponential backoff. |
 
 ## 12. Open items

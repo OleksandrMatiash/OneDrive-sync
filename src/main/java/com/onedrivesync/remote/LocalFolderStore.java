@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -43,6 +45,54 @@ public final class LocalFolderStore implements RemoteStore {
         try (InputStream in = Files.newInputStream(Path.of(file.id()))) {
             in.skipNBytes(start);
             return in.readNBytes(length);
+        }
+    }
+
+    @Override
+    public String ensureFolder(String remotePath) throws IOException {
+        return Files.createDirectories(resolve(remotePath)).toString();
+    }
+
+    @Override
+    public void createFile(String folderId, String name, long size, InputStream data) throws IOException {
+        Path target = Path.of(folderId).resolve(name);
+        long written = Files.copy(data, target); // fails if the file exists
+        if (written != size) {
+            Files.deleteIfExists(target);
+            throw new IOException("Expected " + size + " bytes but got " + written);
+        }
+    }
+
+    @Override
+    public void replaceContent(Item file, long size, InputStream data) throws IOException {
+        Path target = Path.of(file.id());
+        long written = Files.copy(data, target, StandardCopyOption.REPLACE_EXISTING);
+        if (written != size) {
+            throw new IOException("Expected " + size + " bytes but got " + written);
+        }
+    }
+
+    @Override
+    public void rename(Item item, String newName) throws IOException {
+        Path from = Path.of(item.id());
+        Files.move(from, from.resolveSibling(newName));
+    }
+
+    @Override
+    public void moveAndRename(Item file, String destFolderId, String newName) throws IOException {
+        Files.move(Path.of(file.id()), Path.of(destFolderId).resolve(newName));
+    }
+
+    @Override
+    public void delete(Item item) throws IOException {
+        Path p = Path.of(item.id());
+        if (!Files.exists(p)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(p)) {
+            for (Path x : (Iterable<Path>) walk.sorted(Comparator.reverseOrder())::iterator) {
+                Files.delete(x);
+            }
         }
     }
 

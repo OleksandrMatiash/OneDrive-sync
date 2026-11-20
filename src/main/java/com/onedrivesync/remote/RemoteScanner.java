@@ -27,9 +27,17 @@ public final class RemoteScanner {
      * @param keepFolders lower-cased decoded folders that hold excluded or unrecognised items and so
      *                    must never be removed
      * @param ignored     remote paths that are not part of the encrypted tree
+     * @param fileItems   the remote item of each file, by lower-cased decoded path
+     * @param folderItems the remote item of each folder in {@code folders}, by lower-cased decoded path
      */
     public record Snapshot(Map<String, FileEntry> files, Set<String> folders, Set<String> keepFolders,
-                           List<String> ignored) {
+                           List<String> ignored, Map<String, Item> fileItems, Map<String, Item> folderItems) {
+
+        /** Without the remote handles (enough for diffing). */
+        public Snapshot(Map<String, FileEntry> files, Set<String> folders, Set<String> keepFolders,
+                        List<String> ignored) {
+            this(files, folders, keepFolders, ignored, Map.of(), Map.of());
+        }
     }
 
     private final NameCodecProvider codecs;
@@ -67,6 +75,8 @@ public final class RemoteScanner {
         Set<String> folders = new LinkedHashSet<>();
         Set<String> keep = new LinkedHashSet<>();
         List<String> ignored = new ArrayList<>();
+        Map<String, Item> fileItems = new LinkedHashMap<>();
+        Map<String, Item> folderItems = new LinkedHashMap<>();
         for (Item it : items) {
             if (isIgnoredAtRoot(it)) {
                 continue;
@@ -77,6 +87,7 @@ public final class RemoteScanner {
                     addWithAncestors(keep, decoded);
                 } else {
                     folders.add(decoded);
+                    folderItems.put(Entries.key(decoded), it);
                 }
                 continue;
             }
@@ -94,13 +105,14 @@ public final class RemoteScanner {
                 addWithAncestors(keep, dir);
                 continue;
             }
+            fileItems.put(Entries.key(path), it);
             FileEntry prev = files.put(Entries.key(path), new FileEntry(path, file.get().size(), file.get().stamp()));
             if (prev != null) {
                 listener.warn("Remote has two versions of the same file: " + path
                         + " (an earlier interrupted update?)");
             }
         }
-        return new Snapshot(files, folders, keep, ignored);
+        return new Snapshot(files, folders, keep, ignored, fileItems, folderItems);
     }
 
     private static void addWithAncestors(Set<String> keep, String folderPath) {
