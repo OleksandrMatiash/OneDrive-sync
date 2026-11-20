@@ -1,7 +1,9 @@
 package com.onedrivesync.model;
 
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 
@@ -24,6 +26,11 @@ public final class Stamp {
 
     public static String format(Instant instant) {
         return FORMAT.format(instant.atZone(ZoneId.systemDefault()));
+    }
+
+    /** The instant a stamp stands for, in the machine's local time zone (the reverse of {@link #format}). */
+    public static FileTime toFileTime(String stamp) {
+        return FileTime.from(LocalDateTime.parse(stamp, FORMAT).atZone(ZoneId.systemDefault()).toInstant());
     }
 
     /** Cheap shape check: {@code yyyy-MM-dd_HH-mm-ss}. */

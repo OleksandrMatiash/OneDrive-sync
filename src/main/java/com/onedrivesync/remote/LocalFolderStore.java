@@ -49,6 +49,11 @@ public final class LocalFolderStore implements RemoteStore {
     }
 
     @Override
+    public InputStream openRead(Item file) throws IOException {
+        return Files.newInputStream(Path.of(file.id()));
+    }
+
+    @Override
     public String ensureFolder(String remotePath) throws IOException {
         return Files.createDirectories(resolve(remotePath)).toString();
     }

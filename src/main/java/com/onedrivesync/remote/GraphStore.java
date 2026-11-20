@@ -102,6 +102,11 @@ public final class GraphStore implements RemoteStore {
         return client.getRange(GraphClient.BASE + "/me/drive/items/" + file.id() + "/content", start, length);
     }
 
+    @Override
+    public InputStream openRead(Item file) throws IOException {
+        return client.getStream(GraphClient.BASE + "/me/drive/items/" + file.id() + "/content");
+    }
+
     // ---- writing ----
 
     /** Files below this size go up in a single PUT, larger ones through an upload session. */

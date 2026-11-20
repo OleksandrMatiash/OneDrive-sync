@@ -2,6 +2,7 @@ package com.onedrivesync.cli;
 
 import com.onedrivesync.CancellationToken;
 import com.onedrivesync.ProgressListener;
+import com.onedrivesync.RestoreService;
 import com.onedrivesync.SyncService;
 import com.onedrivesync.WrongPassphraseException;
 import com.onedrivesync.crypto.KeyFile;
@@ -37,13 +38,15 @@ public final class Main {
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar init
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar plan d:\_OneDrive_ test
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar apply OneDriveSync-plan-2026-11-20_17-29-03.txt
+    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar restore test D:\Restored
     private static final String USAGE = """
             Usage:
               OneDriveSync init
               OneDriveSync plan <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob]...
                                 [--no-delete] [--only upload,update,move,delete]
               OneDriveSync apply [<plan.txt>] [--threads N]   (asks for the plan file if omitted)
-              OneDriveSync restore|verify ...   (not implemented yet)
+              OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
+              OneDriveSync verify ...   (not implemented yet)
             """;
 
     private Main() {
@@ -70,6 +73,7 @@ public final class Main {
                 case "apply":
                     return apply(settings, List.of(args).subList(1, args.length), out, err);
                 case "restore":
+                    return restore(settings, List.of(args).subList(1, args.length), out, err);
                 case "verify":
                     err.println("The '" + args[0] + "' command is not implemented yet.");
                     return 2;
@@ -213,17 +217,7 @@ public final class Main {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             switch (a) {
-                case "--threads" -> {
-                    String v = value(args, ++i, a);
-                    try {
-                        threads = Integer.parseInt(v);
-                    } catch (NumberFormatException e) {
-                        throw new UsageException("--threads needs a number");
-                    }
-                    if (threads < 1 || threads > 16) {
-                        throw new UsageException("--threads must be between 1 and 16");
-                    }
-                }
+                case "--threads" -> threads = parseThreads(value(args, ++i, a));
                 case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
                 default -> {
                     if (a.startsWith("--")) {
@@ -308,6 +302,69 @@ public final class Main {
             out.println("Some actions failed. Run plan and apply again to retry them.");
         }
         return result.success() ? 0 : 1;
+    }
+
+    private static int restore(AppSettings settings, List<String> args, PrintStream out, PrintStream err)
+            throws IOException {
+        List<String> positional = new ArrayList<>();
+        String localRemote = null;
+        int threads = 4;
+        for (int i = 0; i < args.size(); i++) {
+            String a = args.get(i);
+            switch (a) {
+                case "--threads" -> threads = parseThreads(value(args, ++i, a));
+                case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
+                default -> {
+                    if (a.startsWith("--")) {
+                        throw new UsageException("Unknown option " + a);
+                    }
+                    positional.add(a);
+                }
+            }
+        }
+        if (positional.size() != 2) {
+            throw new UsageException("restore needs <oneDrivePath> and <localPath>");
+        }
+        Path keyPath = settings.keyPath();
+        if (!Files.isRegularFile(keyPath)) {
+            err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
+            return 1;
+        }
+        RemoteStore store = openStore(settings, localRemote, err);
+        if (store == null) {
+            return 1;
+        }
+        ProgressListener listener = listener(out, err);
+        CancellationToken token = new CancellationToken();
+        Runtime.getRuntime().addShutdownHook(new Thread(token::cancel));
+        ExecutionResult result = new RestoreService(new KeyFile(keyPath), store)
+                .restore(positional.get(0), Path.of(positional.get(1)), threads, listener, token);
+
+        out.println();
+        out.printf("Done: %d restored, %d skipped, %d failed, %s written%n", result.done(), result.skipped(),
+                result.failures().size(), PlanFile.humanSize(result.bytesUploaded()));
+        for (String f : result.failures()) {
+            err.println("FAILED " + f);
+        }
+        if (result.cancelled()) {
+            out.println("The run was cancelled; run restore again to continue (finished files are skipped).");
+        } else if (!result.success()) {
+            out.println("Some files failed. Run restore again to retry them.");
+        }
+        return result.success() ? 0 : 1;
+    }
+
+    private static int parseThreads(String v) {
+        int threads;
+        try {
+            threads = Integer.parseInt(v);
+        } catch (NumberFormatException e) {
+            throw new UsageException("--threads needs a number");
+        }
+        if (threads < 1 || threads > 16) {
+            throw new UsageException("--threads must be between 1 and 16");
+        }
+        return threads;
     }
 
     /** The most recent {@code OneDriveSync-plan-*.txt} in the current folder (names sort by date), or null. */

@@ -96,22 +96,44 @@ public final class GraphClient {
      * download URL, which must be requested without the Authorization header.
      */
     public byte[] getRange(String contentUrl, long start, int length) throws IOException {
-        String range = "bytes=" + start + "-" + (start + length - 1);
-        HttpResponse<InputStream> resp = send(() -> authorized(contentUrl).header("Range", range).GET().build(),
-                HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream in = openContent(contentUrl, "bytes=" + start + "-" + (start + length - 1))) {
+            return in.readNBytes(length);
+        }
+    }
+
+    /** Streams a file's whole content. The caller must close the stream. */
+    public InputStream getStream(String contentUrl) throws IOException {
+        return openContent(contentUrl, null);
+    }
+
+    /** Opens the content URL, following Graph's redirect to the pre-authenticated download URL. */
+    private InputStream openContent(String contentUrl, String range) throws IOException {
+        HttpResponse<InputStream> resp = send(() -> {
+            HttpRequest.Builder b = authorized(contentUrl);
+            if (range != null) {
+                b.header("Range", range);
+            }
+            return b.GET().build();
+        }, HttpResponse.BodyHandlers.ofInputStream());
         if (resp.statusCode() / 100 == 3) {
             String location = resp.headers().firstValue("Location")
                     .orElseThrow(() -> new IOException("Redirect without Location from " + contentUrl));
             closeQuietly(resp.body());
-            resp = send(() -> HttpRequest.newBuilder(URI.create(location)).header("Range", range).GET().build(),
-                    HttpResponse.BodyHandlers.ofInputStream());
+            resp = send(() -> {
+                HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(location));
+                if (range != null) {
+                    b.header("Range", range);
+                }
+                return b.GET().build();
+            }, HttpResponse.BodyHandlers.ofInputStream());
         }
-        try (InputStream in = resp.body()) {
-            if (resp.statusCode() != 200 && resp.statusCode() != 206) {
+        InputStream in = resp.body();
+        if (resp.statusCode() != 200 && resp.statusCode() != 206) {
+            try (in) {
                 throw error(contentUrl, resp.statusCode(), new String(in.readNBytes(2000)));
             }
-            return in.readNBytes(length);
         }
+        return in;
     }
 
     /** A failed login: never retried, or the user would be sent to the browser again and again. */

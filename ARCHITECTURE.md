@@ -54,7 +54,7 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 ```
 OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,delete]
 OneDriveSync apply   [<plan.txt>] [--threads N]
-OneDriveSync restore <oneDrivePath> <localPath>
+OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
 OneDriveSync verify  <localPath> <oneDrivePath> [--sample N] [--path sub]
 OneDriveSync init
 ```
@@ -72,6 +72,7 @@ Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the 
   - It refuses to run if the key file no longer matches the plan's `check`, or if the OneDrive data was created with a different salt than the plan expects (the plan was made while the folder was empty and another run initialised it since): run `plan` again.
   - **`Recover.java` is not uploaded yet.** That step is added together with the recovery tool (§9).
 - **`plan`, `apply`, `restore` and `verify`** never create a missing key file; they stop with an error that suggests `init`.
+- **`restore`** downloads everything below `<oneDrivePath>`, decrypts names and content, and rebuilds the folders under `<localPath>` (created if missing), setting both the created and modified time from the remote name. It needs no confirmation because it never overwrites: an existing local file with the same size and timestamp counts as already restored, one with different content is left alone and reported. Each file is written to a temporary `.odsync-part` file and renamed when complete and verified (the size must match the remote name; a corrupted file fails the AES-GCM check), so an interrupted run leaves no half-written files and can simply be repeated. Failures are reported per file and the exit code is 1; `--threads N` (1–16, default 4) sets the parallel downloads. Empty remote folders are not recreated.
 - **`verify`** is read-only. It downloads and decrypts the remote files that the plan would consider up to date and compares them byte by byte with the local files. It reports corrupted or undecryptable files, size mismatches, content that differs despite matching size and timestamp, and pending changes. `--sample N` checks N random files; `--path <sub>` checks one subfolder.
 
 ## 4. Authentication

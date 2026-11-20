@@ -32,6 +32,9 @@ public interface RemoteStore {
     /** Reads up to {@code length} bytes starting at {@code start} from a file item. */
     byte[] readRange(Item file, long start, int length) throws IOException;
 
+    /** Streams the whole stored content of a file. The caller must close the stream. */
+    InputStream openRead(Item file) throws IOException;
+
     /** Creates the folder and any missing parents; returns the folder's id. Safe to call repeatedly. */
     String ensureFolder(String remotePath) throws IOException;
 
