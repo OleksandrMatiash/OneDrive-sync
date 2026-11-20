@@ -1,0 +1,217 @@
+# OneDriveSync — Architecture
+
+> **Status: DRAFT.** Requirements are still being discussed. No implementation starts until this document is approved.
+
+## 1. Goal and scope
+
+OneDriveSync is a Java 17 command-line application. It mirrors one or more local folders to folders in a **OneDrive for Business** account, and it can restore them.
+
+- **Direction:** one-way, local → OneDrive. The local folder is the source of truth. There is no two-way sync.
+- **Privacy:** file names and folder names are encoded with a substitution cipher. File extensions stay readable. File content is encrypted with AES-256, and content must never be decodable without the passphrase.
+- **Approval:** the app computes a plan (uploads, updates, moves, deletes), shows it, and applies it only after the user approves.
+- **Constraints:** fast, minimal dependencies, ready for a future UI.
+- **Empty local folders are not mirrored.** Remote folders that become empty after deletes or moves are removed.
+
+## 2. Build and modules
+
+Maven multi-module project.
+
+| Module | Contents |
+|---|---|
+| `onedrivesync-core` | Library: crypto, file format, name encoding, scanning, diff, Graph client, auth. **No console I/O.** |
+| `onedrivesync-cli` | `Main`, argument parsing, plan printing, `[y/N]` approval. Built as a runnable jar (maven-shade-plugin). |
+| `onedrivesync-recovery` | `Recover.java`: a single source file that needs only the JDK (see §9). |
+| `onedrivesync-ui` | Later. Reuses core unchanged. |
+
+**Dependencies**
+- Runtime: `jackson-databind` only. HTTP is the JDK's `java.net.http.HttpClient`, and crypto is the JDK's own JCA.
+- Tests: JUnit 5.
+- No GraalVM.
+
+### Core API (shared by the CLI and a future UI)
+
+```java
+SyncPlan plan = syncService.plan(localRoot, remotePath, progressListener);
+// a UI may let the user untick individual actions in plan.actions()
+syncService.execute(plan, progressListener, cancellationToken);
+restoreService.restore(remotePath, localRoot, progressListener, cancellationToken);
+```
+
+The caller supplies a `PasswordProvider` (which reads the key file) and an `AuthPrompter` (which opens the browser). The core reports progress, per-file errors and completion as events, and it never prints anything.
+
+### Package layout (core)
+
+| Package | Responsibility |
+|---|---|
+| `crypto` | Key derivation, `ContentCipher` (chunked AES-GCM streams), `NameCipher` (substitution) |
+| `model` | `LocalEntry`, `RemoteEntry`, `RemoteName` (parse and format of the encoded name) |
+| `local` | `LocalScanner` |
+| `remote` | `GraphClient` (retries, throttling), `Auth`, `RemoteScanner`, and the `RemoteStore` interface |
+| `plan` | `Differ`, `SyncPlan`, `Action` (a sealed interface: `Upload`, `Update`, `Move`, `Delete`, `DeleteFolder`) |
+| `exec` | `Executor`: ordering, the parallel transfer pool, progress |
+
+`RemoteStore` has two implementations: Microsoft Graph, and a local folder. The local-folder one lets the whole pipeline be tested offline.
+
+## 3. CLI
+
+```
+OneDriveSync sync    <localPath> <oneDrivePath> [--dry-run] [--yes] [--threads N] [--exclude glob]
+OneDriveSync restore <oneDrivePath> <localPath>
+OneDriveSync verify  <localPath> <oneDrivePath>
+OneDriveSync init    <oneDrivePath>
+```
+
+To sync several folders, run `sync` once per folder pair.
+
+## 4. Authentication
+
+- **Flow:** OAuth 2.0 authorization code with **PKCE**, as a public client. No client secret is used.
+- **Entra ID app registration:** platform "Mobile and desktop applications", redirect URI `http://localhost` (Entra accepts any port).
+- **Steps:**
+  1. Start the JDK's `com.sun.net.httpserver.HttpServer` on a free port.
+  2. Open the browser with `Desktop.browse` at `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize`.
+  3. The redirect delivers the `code` to the local server, and the browser shows "You can close this tab".
+  4. Exchange the code plus the `code_verifier` for tokens.
+- **Scopes:** `Files.ReadWrite offline_access`.
+- **Refresh token:** kept **in memory only**, never written to disk. The user logs in once per run, and long runs renew the access token silently.
+- Upload-session URLs are pre-authenticated, so a large file already uploading doesn't depend on the access token.
+
+## 5. Secret
+
+- The passphrase is stored in **`OneDriveSync.key`** in the application's root folder. The user never types it.
+- **This file is the only way to decrypt the data.** Back it up somewhere other than this PC, and never in the OneDrive account.
+- If the key file lies inside a synced folder, the scanner skips it.
+
+## 6. Content encryption (format v1)
+
+Everything in this section and in §7 is fixed for format version 1 and will be documented in `FORMAT.md`, so that data can be recovered independently of this app.
+
+### Key derivation
+
+```
+masterKey = PBKDF2-HMAC-SHA256(passphrase as UTF-8, kdfSalt, iterations, 32 bytes)   // once per run
+fileKey   = HMAC-SHA256(masterKey, "file"  || fileSalt)
+nameKey   = HMAC-SHA256(masterKey, "names")
+check     = first 8 bytes of HMAC-SHA256(masterKey, "check")
+```
+
+### File layout (big-endian)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `"ODS1"` |
+| 4 | 1 | version = 1 |
+| 5 | 1 | chunkSizeLog2 = 20 (1 MiB) |
+| 6 | 4 | PBKDF2 iterations (≈ 600 000) |
+| 10 | 16 | kdfSalt (the same for the whole sync root) |
+| 26 | 16 | fileSalt (random per file) |
+| 42 | 8 | check |
+| 50 | … | chunks |
+
+### Chunks
+- Each chunk is `AES-256-GCM(fileKey, nonce, AAD = header bytes 0..49)`, with a 16-byte tag.
+- `nonce (12 bytes) = chunkIndex (8 bytes) || lastFlag (4 bytes: 0 or 1)`.
+- An empty file is a single empty last chunk.
+- Truncating, reordering or tampering with chunks is detected.
+
+### Properties
+- Encryption and decryption both stream with constant memory, which matters because the JDK's single-shot GCM decryption buffers the whole input.
+- The encrypted size is known in advance: `50 + size + 16 × max(1, ceil(size / 1 MiB))`. Data therefore streams straight into a Graph upload session, with no temp files.
+- There is no compression.
+
+### Password check (no config file)
+- At startup, the app downloads the first 50 bytes of any one remote file (an HTTP `Range` request), reads `kdfSalt`, derives the key and compares `check`. If they differ, the run stops with "wrong passphrase".
+- This prevents a wrong passphrase from producing a "delete everything, upload everything" plan.
+- If the remote folder is empty, the app generates a new `kdfSalt`, and the first uploaded file carries it.
+
+## 7. Name encoding
+
+### Substitution cipher
+- The cipher is monoalphabetic and **case-preserving**. Each character class has one permutation, applied identically to lowercase and uppercase.
+- OneDrive is case-insensitive: `qQ` and `Qq` would be the same name, and one would overwrite the other. Because of the case-preserving rule, encoded names collide only if the original names already collide, which Windows doesn't allow.
+- Character classes (alphabets are fixed for v1):
+  - Latin: `abcdefghijklmnopqrstuvwxyz`
+  - Digits: `0123456789`
+  - Cyrillic (Ukrainian and Russian): `абвгґдеєёжзиіїйклмнопрстуфхцчшщъыьэюя`, which includes the Ukrainian `ґ є і ї`. Uppercase forms (`Ґ Є І Ї`…) map through the same table.
+- All other characters (spaces, punctuation, other scripts) pass through unchanged. This includes the Ukrainian apostrophe in all its forms (`'` U+0027, `’` U+2019, `ʼ` U+02BC). It can't join a letter class, because it has no uppercase form: if `А` and `а` both mapped to `'`, decoding would be ambiguous.
+- **The mapping itself is never stored or hardcoded.** The code contains only the fixed alphabets (which characters are substituted) and the shuffle algorithm. The actual letter-to-letter mapping is computed at runtime from the passphrase: a different passphrase gives a completely different mapping. So the code, including the public `Recover.java`, reveals nothing without the key file.
+- Names are normalized to Unicode NFC before encoding.
+- **Permutation:** a Fisher–Yates shuffle driven by the byte stream `HMAC-SHA256(nameKey, className || counter)`, counter = 0, 1, 2, … The tables are built once per run, and decoding uses the inverse table.
+- Encoding preserves length, which helps with OneDrive's 400-character path limit.
+- **Folder-name guards:** reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`…), a leading `~$`, and trailing dots or spaces must be escaped. File names get this protection from the metadata suffix.
+
+### Remote file name format
+
+```
+<encodedBase><.ext> <size> <yyyy-MM-dd_HH-mm-ss>
+```
+
+Examples:
+- `djksdvm.zip 2525300 2026-11-20_12-34-59`
+- `djksdvm 2525300 2026-11-20_12-34-59` (no extension)
+
+Parsing rules:
+- Read the name **from the right**: the last space-separated token is the timestamp, the one before it is the size in bytes, and the rest is the name. Spaces inside the name are therefore fine.
+- The extension is the text after the last dot of the name, unless that dot is the leading character (`.bashrc` has no extension). The extension is kept in plain form. `archive.tar.gz` → encoded `archive.tar` + `.gz`.
+- Remote folder names are just the encoded original names.
+
+### Timestamp
+- The timestamp is **`max(creationTime, lastModifiedTime)`** of the local file, for example created 2026-10-11 and modified 2022-05-10 gives 2026-10-11. This is typical for copied files.
+- It is written in the machine's **local time**, with no UTC conversion. Java converts using the time-zone rules valid at that moment, so daylight-saving changes don't shift stored values.
+- **Known risk:** changing the PC's time-zone setting makes every file look modified.
+- It is compared as the formatted string, so no date is ever parsed.
+- Restore sets both the created and modified times from this value, so a restored folder matches the remote exactly.
+
+## 8. Change detection (diff)
+
+All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS and OneDrive are both case-insensitive).
+
+1. **On both sides**, size or timestamp string differs → `Update`.
+2. **Local only** → candidate `Upload`. **Remote only** → candidate `Delete`.
+3. **Move or rename detection.** Match deletion candidates to upload candidates by `(size, timestamp, extension)`. When the match is unique and the file isn't tiny, emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete. Optionally collapse a whole folder's moves into one folder move.
+4. **Collapsing deletes.** A remote folder with no local counterpart becomes one `DeleteFolder` for its topmost level.
+5. **Safety.** Warn loudly when the plan deletes more than X % of the remote files (wrong path, unmounted drive). Deleted items go to the OneDrive recycle bin.
+
+**Plan output:** the actions with **decoded** paths, counts and total bytes, then `[y/N]`. `--dry-run` only prints; `--yes` skips the prompt.
+
+## 9. Recovery tool (`Recover.java`)
+
+- A single source file that needs only the JDK and no build:
+  `java Recover.java <keyFile> <downloadedEncryptedDir> <outputDir> [--names-only]`
+- **The app uploads it, unencrypted, to the OneDrive sync root**, next to the encrypted data. It contains no secrets.
+- It works on a downloaded copy (a zip from the OneDrive web UI, or a folder synced by the OneDrive client), so it contains no Graph or login code.
+- **Steps:**
+  1. Read the passphrase and take `kdfSalt` from the header of any file.
+  2. Derive `masterKey` and `nameKey`, and verify `check`.
+  3. Rebuild the substitution tables from `nameKey` as in §7 and invert them. No mapping is hardcoded in the tool, so publishing it next to the data is safe.
+  4. For each path segment: decode folder names. For files, split from the right into name / size / timestamp, keep the extension, and decode the base name.
+  5. Decrypt the chunks, verify the size against the name, and set the created and modified times from the timestamp.
+- `--names-only` prints the decoded paths without decrypting, which helps find a single file.
+
+## 10. Execution
+
+### Order
+Moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source.
+
+### Crash safety
+- **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.
+- **Upload sessions:** invisible until complete, so an interrupted upload leaves nothing behind.
+- **Before each upload**, check the local size and timestamp again. If the file changed since the scan, skip it and report it.
+- **Re-running is safe.** After any failure, simply run the command again.
+
+## 11. Performance
+
+| Area | Approach |
+|---|---|
+| Local scan | `Files.walkFileTree` (on Windows, attributes come with the directory listing). Exclusions: `Thumbs.db`, `desktop.ini`, `~$*`, the key file, and `--exclude` globs. |
+| Remote scan | On Business, delta queries have historically worked only on the drive root. Default: a recursive `children` listing, 8 folders in parallel, with `$select=id,name,size,folder,parentReference`. Optional: a root delta with a cached `deltaLink`. Verify which works on the target tenant. |
+| Transfers | A pool of 4–6 parallel transfers. Files under 4 MiB use a single `PUT`; larger ones use an upload session with ~10 MiB fragments (a multiple of 320 KiB). |
+| Folders | A path-based `PUT /root:/a/b/c/file:/content` creates missing parent folders automatically. |
+| Small operations | Moves and deletes go through `$batch`, 20 requests per batch. |
+| Throttling | Honor `Retry-After` on 429 and 503, with exponential backoff. |
+
+## 12. Open items
+
+- Confirm whether delta queries work on a subfolder in the target tenant.
+- The threshold X % for the mass-delete warning.
+- Default exclusion list.
