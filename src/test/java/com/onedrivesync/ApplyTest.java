@@ -20,6 +20,8 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.util.List;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -160,6 +162,57 @@ class ApplyTest {
         assertArrayEquals(Files.readAllBytes(local().resolve("Документи/sub/c.txt")),
                 decryptRemote(plan, "Документи/sub/c.txt"));
         assertTrue(plan().isEmpty(), "remote now mirrors local");
+    }
+
+    @Test
+    void withHashesATouchedFileIsOnlyRetimedAndAHiddenChangeIsFound() throws IOException {
+        Path a = local().resolve("a.txt");
+        Path b = local().resolve("b.txt");
+        write(a, 3000, 1);
+        write(b, 3000, 2);
+        assertTrue(apply(plan()).success());
+
+        // a.txt: same content, only the modified time changes
+        Files.setLastModifiedTime(a, FileTime.fromMillis(Files.getLastModifiedTime(a).toMillis() + 3_600_000));
+        // b.txt: different content, same size, same modified time (invisible to size + timestamp)
+        FileTime keep = Files.getLastModifiedTime(b);
+        write(b, 3000, 99);
+        Files.setLastModifiedTime(b, keep);
+
+        SyncPlan withoutHashes = plan();
+        assertEquals(1, withoutHashes.actions().size());
+        assertEquals("a.txt", withoutHashes.actions().get(0).path());
+
+        SyncPlan withHashes = service(PW).plan(local(), "/Backup",
+                new PlanOptions(List.of(), false, null, true), ProgressListener.NONE);
+        assertEquals(1, withHashes.count(com.onedrivesync.plan.Action.Type.RETIME));
+        assertEquals(1, withHashes.count(com.onedrivesync.plan.Action.Type.UPDATE));
+        assertEquals("b.txt", withHashes.actions().stream()
+                .filter(x -> x.type() == com.onedrivesync.plan.Action.Type.UPDATE).findFirst().orElseThrow().path());
+        assertTrue(PlanFile.read(planFile(withHashes)).hash(), "the plan file records that hashes were compared");
+
+        ExecutionResult result = apply(withHashes);
+
+        assertTrue(result.success(), result.failures().toString());
+        assertEquals(2, result.done());
+        assertEquals(3000, result.bytesUploaded(), "only b.txt is uploaded");
+        assertArrayEquals(Files.readAllBytes(a), decryptRemote(withHashes, "a.txt"));
+        assertArrayEquals(Files.readAllBytes(b), decryptRemote(withHashes, "b.txt"));
+        assertTrue(plan().isEmpty());
+        assertTrue(service(PW).plan(local(), "/Backup", new PlanOptions(List.of(), false, null, true),
+                ProgressListener.NONE).isEmpty());
+    }
+
+    @Test
+    void theHashInTheNameMatchesTheContentThatWasStored() throws IOException {
+        write(local().resolve("a.txt"), 3000, 1);
+        write(local().resolve("big.bin"), 2_500_000, 2);
+        assertTrue(apply(plan()).success());
+
+        // a plan that compares hashes finds nothing to do only if every name carries the right hash
+        SyncPlan withHashes = service(PW).plan(local(), "/Backup", new PlanOptions(List.of(), false, null, true),
+                ProgressListener.NONE);
+        assertTrue(withHashes.isEmpty(), withHashes.actions().toString());
     }
 
     @Test

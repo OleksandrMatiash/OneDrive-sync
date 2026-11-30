@@ -13,18 +13,18 @@ public final class NameCodec {
         this.cipher = cipher;
     }
 
-    /** Encodes a file name (no folders) into its remote name with size and timestamp. */
-    public String encodeFileName(String fileName, long size, String stamp) {
+    /** Encodes a file name (no folders) into its remote name with size, timestamp and content hash. */
+    public String encodeFileName(String fileName, long size, String stamp, String hash) {
         int dot = RemoteName.extensionDot(fileName);
         String base = dot < 0 ? fileName : fileName.substring(0, dot);
         String ext = dot < 0 ? "" : fileName.substring(dot);
-        return new RemoteName(cipher.encode(base) + ext, size, stamp).format();
+        return new RemoteName(cipher.encode(base) + ext, size, stamp, hash).format();
     }
 
     /** Encodes a '/'-separated relative file path. */
-    public String encodeFilePath(String relPath, long size, String stamp) {
+    public String encodeFilePath(String relPath, long size, String stamp, String hash) {
         int slash = relPath.lastIndexOf('/');
-        String file = encodeFileName(relPath.substring(slash + 1), size, stamp);
+        String file = encodeFileName(relPath.substring(slash + 1), size, stamp, hash);
         return slash < 0 ? file : encodeFolderPath(relPath.substring(0, slash)) + "/" + file;
     }
 
@@ -51,7 +51,7 @@ public final class NameCodec {
     }
 
     /** Decoded file name plus its parsed metadata. */
-    public record DecodedFile(String name, long size, String stamp) {
+    public record DecodedFile(String name, long size, String stamp, String hash) {
     }
 
     public Optional<DecodedFile> decodeFileName(String remoteName) {
@@ -59,7 +59,7 @@ public final class NameCodec {
             int dot = RemoteName.extensionDot(rn.name());
             String base = dot < 0 ? rn.name() : rn.name().substring(0, dot);
             String ext = dot < 0 ? "" : rn.name().substring(dot);
-            return new DecodedFile(cipher.decode(base) + ext, rn.size(), rn.stamp());
+            return new DecodedFile(cipher.decode(base) + ext, rn.size(), rn.stamp(), rn.hash());
         });
     }
 }

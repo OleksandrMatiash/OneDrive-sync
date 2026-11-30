@@ -3,6 +3,7 @@ package com.onedrivesync.exec;
 import com.onedrivesync.CancellationToken;
 import com.onedrivesync.ProgressListener;
 import com.onedrivesync.crypto.ContentCipher;
+import com.onedrivesync.crypto.ContentHash;
 import com.onedrivesync.crypto.KeySet;
 import com.onedrivesync.model.Entries;
 import com.onedrivesync.model.NameCodec;
@@ -70,6 +71,7 @@ public final class Executor {
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, threads));
         try {
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Move).toList());
+            runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Retime).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Upload).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Update).toList());
             runPhase(pool, token, actions.stream().filter(a -> a instanceof Action.Delete).toList());
@@ -119,6 +121,8 @@ public final class Executor {
             update(u);
         } else if (a instanceof Action.Move m) {
             move(m);
+        } else if (a instanceof Action.Retime r) {
+            retime(r);
         } else if (a instanceof Action.Delete d) {
             delete(d);
         } else if (a instanceof Action.DeleteFolder f) {
@@ -131,12 +135,15 @@ public final class Executor {
         if (!unchanged(file, u.size(), u.stamp(), u.path())) {
             return;
         }
-        String enc = codec.encodeFilePath(u.path(), u.size(), u.stamp());
+        // the name carries the content hash, so the file is read once to hash it and once to upload it;
+        // the upload fails if the content changed in between
+        String hash = ContentHash.of(file, keys);
+        String enc = codec.encodeFilePath(u.path(), u.size(), u.stamp(), hash);
         int slash = enc.lastIndexOf('/');
         String folder = slash < 0 ? "" : enc.substring(0, slash);
         String name = enc.substring(slash + 1);
         String folderId = store.ensureFolder(join(remoteRoot, folder));
-        try (InputStream in = ContentCipher.encrypt(Files.newInputStream(file), u.size(), keys, iterations, kdfSalt)) {
+        try (InputStream in = encrypted(file, u.size(), hash)) {
             store.createFile(folderId, name, ContentCipher.encryptedSize(u.size()), in);
         }
         finished("Uploaded " + u.path() + " (" + PlanFile.humanSize(u.size()) + ")", u.size());
@@ -152,8 +159,9 @@ public final class Executor {
         if (!unchanged(file, u.size(), u.newStamp(), u.path())) {
             return;
         }
-        String newName = codec.encodeFileName(fileName(u.path()), u.size(), u.newStamp());
-        try (InputStream in = ContentCipher.encrypt(Files.newInputStream(file), u.size(), keys, iterations, kdfSalt)) {
+        String hash = ContentHash.of(file, keys);
+        String newName = codec.encodeFileName(fileName(u.path()), u.size(), u.newStamp(), hash);
+        try (InputStream in = encrypted(file, u.size(), hash)) {
             store.replaceContent(item, ContentCipher.encryptedSize(u.size()), in);
         }
         // Only now does the name carry the new size and timestamp. If we crash before this, the old name
@@ -169,7 +177,9 @@ public final class Executor {
             if (item == null) {
                 throw new IOException("the remote file was not found");
             }
-            String enc = codec.encodeFilePath(m.to(), m.size(), m.stamp());
+            // same content, so the hash in the name stays; size and timestamp are the local file's
+            String hash = snapshot.files().get(Entries.key(m.path())).hash();
+            String enc = codec.encodeFilePath(m.to(), m.size(), m.stamp(), hash);
             int slash = enc.lastIndexOf('/');
             String folder = slash < 0 ? "" : enc.substring(0, slash);
             String folderId = store.ensureFolder(join(remoteRoot, folder));
@@ -179,6 +189,23 @@ public final class Executor {
             failedMoveSources.add(Entries.key(m.path()));
             throw e;
         }
+    }
+
+    /** Only the remote name changes: same content, new timestamp. */
+    private void retime(Action.Retime r) throws IOException {
+        RemoteStore.Item item = snapshot.fileItems().get(Entries.key(r.path()));
+        if (item == null) {
+            throw new IOException("the remote file was not found");
+        }
+        String hash = snapshot.files().get(Entries.key(r.path())).hash();
+        store.rename(item, codec.encodeFileName(fileName(r.path()), r.size(), r.newStamp(), hash));
+        finished("Retimed " + r.path(), 0);
+    }
+
+    /** The encrypted content of a local file, checked against the hash that goes into its name. */
+    private InputStream encrypted(Path file, long size, String hash) throws IOException {
+        InputStream plain = ContentHash.verifying(Files.newInputStream(file), keys, hash);
+        return ContentCipher.encrypt(plain, size, keys, iterations, kdfSalt);
     }
 
     private void delete(Action.Delete d) throws IOException {

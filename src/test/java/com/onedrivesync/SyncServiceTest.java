@@ -57,7 +57,8 @@ class SyncServiceTest {
     /** Creates a fake encrypted remote file: a valid header followed by padding. */
     private void remoteFile(String pass, String relPath, long size, String stamp) throws IOException {
         KeySet keys = KeySet.derive(pass, SALT, ITER);
-        Path target = remoteBase().resolve("Backup").resolve(codec(pass).encodeFilePath(relPath, size, stamp));
+        Path target = remoteBase().resolve("Backup")
+                .resolve(codec(pass).encodeFilePath(relPath, size, stamp, "0123456789abcdef"));
         Files.createDirectories(target.getParent());
         byte[] header = new FileHeader(1, 20, ITER, SALT, new byte[16], keys.check()).toBytes();
         Files.write(target, header);

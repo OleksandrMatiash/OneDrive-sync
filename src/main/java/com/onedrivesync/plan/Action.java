@@ -5,7 +5,7 @@ import java.util.List;
 /** One step of a sync plan. Paths are decoded, '/'-separated and relative to the sync root. */
 public sealed interface Action {
 
-    enum Type { MOVE, UPLOAD, UPDATE, DELETE }
+    enum Type { MOVE, RETIME, UPLOAD, UPDATE, DELETE }
 
     /** The path this action is about (the source path for a move). */
     String path();
@@ -23,6 +23,17 @@ public sealed interface Action {
         @Override
         public Type type() {
             return Type.UPDATE;
+        }
+    }
+
+    /**
+     * The content is the same (equal hash) but the file's modified time differs: only the remote name
+     * gets the new timestamp, nothing is uploaded. Planned only with content hashes enabled.
+     */
+    record Retime(String path, long size, String oldStamp, String newStamp) implements Action {
+        @Override
+        public Type type() {
+            return Type.RETIME;
         }
     }
 

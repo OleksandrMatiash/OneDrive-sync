@@ -3,6 +3,7 @@ package com.onedrivesync.plan;
 import com.onedrivesync.plan.Action.Delete;
 import com.onedrivesync.plan.Action.DeleteFolder;
 import com.onedrivesync.plan.Action.Move;
+import com.onedrivesync.plan.Action.Retime;
 import com.onedrivesync.plan.Action.Update;
 import com.onedrivesync.plan.Action.Upload;
 
@@ -30,7 +31,7 @@ public final class PlanFile {
     private PlanFile() {
     }
 
-    private static final Pattern HEADER_LINE = Pattern.compile("^#\\s+(local|remote|check|kdf|exclude):\\s*(.*)$");
+    private static final Pattern HEADER_LINE = Pattern.compile("^#\\s+(local|remote|check|kdf|hash|exclude):\\s*(.*)$");
     private static final String SIZE = "\\d+(?:\\.\\d+)? (?:B|KB|MB|GB|TB)";
     private static final String STAMP = "\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}";
     private static final Pattern SIZE_COLUMN = Pattern.compile("^" + SIZE + "$");
@@ -47,6 +48,7 @@ public final class PlanFile {
         String remote = null;
         String check = null;
         String kdf = null;
+        boolean hash = false;
         List<String> excludes = new ArrayList<>();
         List<ParsedPlan.Entry> entries = new ArrayList<>();
         boolean actionSeen = false;
@@ -65,6 +67,7 @@ public final class PlanFile {
                         case "remote" -> remote = value;
                         case "check" -> check = value;
                         case "kdf" -> kdf = value;
+                        case "hash" -> hash = value.equalsIgnoreCase("yes");
                         default -> excludes.add(value);
                     }
                 }
@@ -83,7 +86,7 @@ public final class PlanFile {
             }
             HexFormat hex = HexFormat.of();
             return new ParsedPlan(local, remote, hex.parseHex(check), Integer.parseInt(kdfParts[0]),
-                    hex.parseHex(kdfParts[1]), List.copyOf(excludes), List.copyOf(entries));
+                    hex.parseHex(kdfParts[1]), List.copyOf(excludes), hash, List.copyOf(entries));
         } catch (IllegalArgumentException e) {
             throw new PlanFormatException("The plan file header is invalid: " + e.getMessage());
         }
@@ -96,10 +99,11 @@ public final class PlanFile {
                 expect(p.length == 3 && SIZE_COLUMN.matcher(p[2]).matches(), no, line);
                 return entry(no, Action.Type.UPLOAD, path(p[1], no, line), "", line);
             }
-            case "update" -> {
+            case "update", "retime" -> {
                 Matcher m = p.length == 4 ? UPDATE_COLUMN.matcher(p[3]) : null;
                 expect(m != null && SIZE_COLUMN.matcher(p[2]).matches() && m.matches(), no, line);
-                return entry(no, Action.Type.UPDATE, path(p[1], no, line), m.group(2), line);
+                Action.Type type = p[0].equals("update") ? Action.Type.UPDATE : Action.Type.RETIME;
+                return entry(no, type, path(p[1], no, line), m.group(2), line);
             }
             case "move" -> {
                 expect(p.length == 4 && p[2].startsWith("-> ") && SIZE_COLUMN.matcher(p[3]).matches(), no, line);
@@ -161,6 +165,7 @@ public final class PlanFile {
         for (String ex : plan.excludes()) {
             sb.append("# exclude: ").append(ex).append('\n');
         }
+        sb.append("# hash:    ").append(plan.hash() ? "yes" : "no").append('\n');
         for (String w : plan.warnings()) {
             sb.append("# WARNING: ").append(w).append('\n');
         }
@@ -172,6 +177,7 @@ public final class PlanFile {
         }
 
         section(sb, plan, Action.Type.MOVE, "MOVE", false);
+        section(sb, plan, Action.Type.RETIME, "RETIME", false);
         section(sb, plan, Action.Type.UPLOAD, "UPLOAD", true);
         section(sb, plan, Action.Type.UPDATE, "UPDATE", false);
         section(sb, plan, Action.Type.DELETE, "DELETE", false);
@@ -199,6 +205,9 @@ public final class PlanFile {
                     .append(humanSize(m.size())).append('\n');
         } else if (a instanceof Upload u) {
             sb.append("upload\t").append(u.path()).append('\t').append(humanSize(u.size())).append('\n');
+        } else if (a instanceof Retime r) {
+            sb.append("retime\t").append(r.path()).append('\t').append(humanSize(r.size())).append('\t')
+                    .append(r.oldStamp()).append(" -> ").append(r.newStamp()).append('\n');
         } else if (a instanceof Update u) {
             sb.append("update\t").append(u.path()).append('\t').append(humanSize(u.size())).append('\t')
                     .append(u.oldStamp()).append(" -> ").append(u.newStamp()).append('\n');

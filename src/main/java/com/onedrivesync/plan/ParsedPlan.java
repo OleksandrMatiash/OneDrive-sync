@@ -6,15 +6,16 @@ import java.util.Locale;
 /**
  * A plan file read back by {@code apply}.
  *
+ * @param hash    the plan compared content hashes, so {@code apply} must too
  * @param entries the action lines that are still active (not deleted or commented out)
  */
 public record ParsedPlan(String localRoot, String remotePath, byte[] check, int kdfIterations, byte[] kdfSalt,
-                         List<String> excludes, List<Entry> entries) {
+                         List<String> excludes, boolean hash, List<Entry> entries) {
 
     /**
      * One action line. {@code detail} is what must also match the fresh plan: the new timestamp of an
-     * update, the target path of a move, the file count of a folder delete, empty otherwise. The path
-     * of a folder delete ends with '/'.
+     * update or retime, the target path of a move, the file count of a folder delete, empty otherwise. The
+     * path of a folder delete ends with '/'.
      */
     public record Entry(int line, Action.Type type, String path, String detail, String text) {
 
@@ -38,6 +39,8 @@ public record ParsedPlan(String localRoot, String remotePath, byte[] check, int 
             return new Entry(0, u.type(), u.path(), "", "");
         } else if (a instanceof Action.Update u) {
             return new Entry(0, u.type(), u.path(), u.newStamp(), "");
+        } else if (a instanceof Action.Retime r) {
+            return new Entry(0, r.type(), r.path(), r.newStamp(), "");
         } else if (a instanceof Action.Move m) {
             return new Entry(0, m.type(), m.path(), m.to(), "");
         } else if (a instanceof Action.Delete d) {

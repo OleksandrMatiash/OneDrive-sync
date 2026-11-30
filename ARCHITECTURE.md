@@ -52,7 +52,7 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 ## 3. CLI
 
 ```
-OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,delete]
+OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,retime,delete] [--hash]
 OneDriveSync apply   [<plan.txt>] [--threads N]
 OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
 OneDriveSync verify  <localPath> <oneDrivePath> [--sample N] [--path sub]
@@ -64,6 +64,7 @@ Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the 
 - **`init`** creates `OneDriveSync.key` in the application folder with a strong random passphrase and reminds the user to back it up. It refuses to overwrite an existing key file. It touches nothing in OneDrive: the first `apply` creates the remote folder, generates the salt and uploads `Recover.java`.
   It also creates a template `OneDriveSync.properties` (`clientId`, `tenantId`) for the Entra ID app registration; `ONEDRIVESYNC_CLIENT_ID` / `ONEDRIVESYNC_TENANT_ID` override it. The application folder (where `OneDriveSync.key` and `OneDriveSync.properties` live) is the folder the program is run from, or `ONEDRIVESYNC_HOME` if set.
 - **`plan`** scans both sides, computes the plan (§8) and writes it to a plan file (§8a). It changes nothing.
+- **`--hash`** (off by default) makes `plan` compare keyed content hashes of the local files with the hashes in the remote names (§8, rule 1). It is slower, because every local file that exists on both sides is read, but it finds changes that keep size and modified time, and it turns "only the timestamp changed" (touched, copied or restored files) into a cheap rename instead of an upload. The plan file records the choice, so `apply` follows it.
 - **`--exclude <pattern>`** (repeatable) skips files or folders during `plan`.
   - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
   - Excluded paths are ignored **on both sides**: they are never uploaded, and copies already in OneDrive are never deleted or moved.
@@ -104,6 +105,7 @@ Everything in this section and in §7 is fixed for format version 1 and will be 
 masterKey = PBKDF2-HMAC-SHA256(passphrase as UTF-8, kdfSalt, iterations, 32 bytes)   // once per run
 fileKey   = HMAC-SHA256(masterKey, "file"  || fileSalt)
 nameKey   = HMAC-SHA256(masterKey, "names")
+hashKey   = HMAC-SHA256(masterKey, "hash")
 check     = first 8 bytes of HMAC-SHA256(masterKey, "check")
 ```
 
@@ -155,32 +157,34 @@ check     = first 8 bytes of HMAC-SHA256(masterKey, "check")
 ### Remote file name format
 
 ```
-<encodedBase><.ext> <size> <yyyy-MM-dd_HH-mm-ss>
+<encodedBase><.ext> <size> <yyyy-MM-dd_HH-mm-ss> <hash>
 ```
 
 Examples:
-- `djksdvm.zip 2525300 2026-11-20_12-34-59`
-- `djksdvm 2525300 2026-11-20_12-34-59` (no extension)
+- `djksdvm.zip 2525300 2026-11-20_12-34-59 3fa9c07d11b2e456`
+- `djksdvm 2525300 2026-11-20_12-34-59 3fa9c07d11b2e456` (no extension)
 
 Parsing rules:
-- Read the name **from the right**: the last space-separated token is the timestamp, the one before it is the size in bytes, and the rest is the name. Spaces inside the name are therefore fine.
+- Read the name **from the right**: the last space-separated token is the content hash, the one before it the timestamp (UTC), the one before that the size in bytes, and the rest is the name. Spaces inside the name are therefore fine.
+- The **hash** is the first 8 bytes of `HMAC-SHA256(hashKey, plain content)` as 16 lower-case hex characters. It is keyed, so it tells nothing about the content without the key file. It is computed on every upload and update (the file is read once to hash it and once to upload it; the upload fails if the content changed in between).
 - The extension is the text after the last dot of the name, unless that dot is the leading character (`.bashrc` has no extension). The extension is kept in plain form. `archive.tar.gz` → encoded `archive.tar` + `.gz`.
 - Remote folder names are just the encoded original names.
 
 ### Timestamp
-- The timestamp is **`max(creationTime, lastModifiedTime)`** of the local file, for example created 2026-10-11 and modified 2022-05-10 gives 2026-10-11. This is typical for copied files.
-- It is written in the machine's **local time**, with no UTC conversion. Java converts using the time-zone rules valid at that moment, so daylight-saving changes don't shift stored values.
-- **Known risk:** changing the PC's time-zone setting makes every file look modified.
+- The timestamp is the local file's **`lastModifiedTime` in UTC**, truncated to whole seconds. The creation time is not used: a copied file has a new creation time but the same content, and the content hash (below) is what recognises that.
+- Because it is UTC, changing the PC's time zone or daylight saving does not change any stored value.
 - It is compared as the formatted string, so no date is ever parsed.
-- Restore sets both the created and modified times from this value, so a restored folder matches the remote exactly.
+- Restore sets both the created and modified times from this value.
 
 ## 8. Change detection (diff)
 
 All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS and OneDrive are both case-insensitive).
 
-1. **On both sides**, size or timestamp string differs → `Update`.
+1. **On both sides:**
+   - *Default (no hashes):* size or timestamp string differs → `Update`. This reads no file content.
+   - *With `plan --hash`:* a size difference → `Update`. For files of equal size the local file is read and hashed, and the hash is compared with the one in the remote name. Different hash → `Update` (even if the timestamp is equal, which finds changes that keep size and modified time). Same hash but different timestamp → `Retime`: only the remote file is renamed to carry the new timestamp, nothing is uploaded. Same hash and timestamp → unchanged. Costs one full read of every local file that exists on both sides.
 2. **Local only** → candidate `Upload`. **Remote only** → candidate `Delete`.
-3. **Move or rename detection.** Match deletion candidates to upload candidates by `(size, timestamp)`; the extension may differ, so changing it is still a rename. When the match is unique (exactly one candidate on each side), emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete. A renamed or moved folder is not a special case: each of its files becomes a `Move`, and the old folder, now empty, is removed by rule 4.
+3. **Move or rename detection.** Match deletion candidates to upload candidates by `(size, timestamp)`, or with `--hash` by `(size, hash)` (so the timestamp may differ; only uploads of the same size as a deleted file are hashed); the extension may differ, so changing it is still a rename. The file keeps its remote hash. When the match is unique (exactly one candidate on each side), emit `Move` (one PATCH of `parentReference` and `name`) instead of upload + delete. A renamed or moved folder is not a special case: each of its files becomes a `Move`, and the old folder, now empty, is removed by rule 4.
 4. **Collapsing deletes.** A remote folder that has no local file under it (so it would be empty once the plan is applied) becomes one `DeleteFolder`, for its topmost level only. The files inside that were deleted are listed with it; files that were moved out are not. Folders that hold excluded or unrecognised remote items are never removed.
 5. **Safety.** Warn loudly when the plan deletes more than X % of the remote files (wrong path, unmounted drive). Deleted items go to the OneDrive recycle bin.
 
@@ -192,7 +196,7 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 - `plan` writes the file to `--out`, or by default to `OneDriveSync-plan-<yyyy-MM-dd_HH-mm-ss>.txt` in the current folder, and prints the totals.
 - It is plain UTF-8 text with **decoded** paths. Columns are tab-separated, so paths with spaces are safe.
 - The header stores the local path, the remote path, the creation time and the key's `check` value. So `apply` needs only the file, and it refuses to run if the key file has changed since.
-- The header also stores `kdf: <iterations> <kdfSalt hex>` (not secret), so `apply` uses the same salt when the remote folder was empty at planning time, plus one `exclude:` line per pattern and `WARNING:` lines.
+- The header also stores `kdf: <iterations> <kdfSalt hex>` (not secret), so `apply` uses the same salt when the remote folder was empty at planning time, one `exclude:` line per pattern, `hash: yes|no` (`apply` plans the same way as `plan` did, so its fresh plan matches), and `WARNING:` lines.
 - **Editing:** the user may delete a line or put `#` in front of it to skip that action. Changing a line is not allowed; `apply` reports it with its line number and stops.
 
 ```
@@ -201,9 +205,14 @@ All lookups are O(n) hash maps keyed by the **lower-cased relative path** (NTFS 
 # local:   D:\Docs
 # remote:  /Backup/Docs
 # check:   9f3a1c07e2b4d856
+# kdf:     600000 1c54b9f759b202ca9e0fbb7be6923316
+# hash:    yes
 # Delete a line or put # in front of it to skip that action. Don't edit the lines themselves.
 ## MOVE (1)
-move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB## UPLOAD (1, 2.4 MB)
+move	Photos/2024/img_001.jpg	-> Photos/Archive/img_001.jpg	3.2 MB
+## RETIME (1)
+retime	Photos/2024/img_002.jpg	3.1 MB	2026-11-19_10-00-01 -> 2026-11-20_09-12-44
+## UPLOAD (1, 2.4 MB)
 upload	Docs/report.pdf	2.4 MB
 ## UPDATE (1)
 update	Docs/budget.xlsx	120 KB	2026-11-19_10-00-01 -> 2026-11-20_09-12-44
@@ -242,17 +251,17 @@ delete-folder	Old/Drafts/	14 files, 23 MB
   1. Read the passphrase and take `kdfSalt` from the header of any file.
   2. Derive `masterKey` and `nameKey`, and verify `check`.
   3. Rebuild the substitution tables from `nameKey` as in §7 and invert them. No mapping is hardcoded in the tool, so publishing it next to the data is safe.
-  4. For each path segment: decode folder names. For files, split from the right into name / size / timestamp, keep the extension, and decode the base name.
+  4. For each path segment: decode folder names. For files, split from the right into name / size / timestamp / hash, keep the extension, and decode the base name.
   5. Decrypt the chunks, verify the size against the name, and set the created and modified times from the timestamp.
 - `--names-only` prints the decoded paths without decrypting, which helps find a single file.
 
 ## 10. Execution
 
 ### Order
-Moves → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file out of it failed.
+Moves → retimes → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file out of it failed.
 
 ### Crash safety
-- **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.
+- **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp hash` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.
 - **Upload sessions:** invisible until complete, so an interrupted upload leaves nothing behind.
 - **Before each upload**, check the local size and timestamp again. If the file changed since the scan, skip it and report it.
 - **Re-running is safe.** After any failure, simply run the command again.

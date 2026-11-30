@@ -46,6 +46,11 @@ public final class KeySet {
         return hmac("names".getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Key for the content hashes that go into file names. */
+    public byte[] hashKey() {
+        return hmac("hash".getBytes(StandardCharsets.UTF_8));
+    }
+
     public byte[] check() {
         return Arrays.copyOf(hmac("check".getBytes(StandardCharsets.UTF_8)), CHECK_LENGTH);
     }

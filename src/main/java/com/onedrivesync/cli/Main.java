@@ -43,7 +43,7 @@ public final class Main {
             Usage:
               OneDriveSync init
               OneDriveSync plan <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob]...
-                                [--no-delete] [--only upload,update,move,delete]
+                                [--no-delete] [--only upload,update,move,retime,delete] [--hash]
               OneDriveSync apply [<plan.txt>] [--threads N]   (asks for the plan file if omitted)
               OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
               OneDriveSync verify ...   (not implemented yet)
@@ -123,6 +123,7 @@ public final class Main {
         String outFile = null;
         String localRemote = null;
         boolean noDelete = false;
+        boolean hash = false;
         Set<Action.Type> only = null;
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
@@ -130,6 +131,7 @@ public final class Main {
                 case "--out" -> outFile = value(args, ++i, a);
                 case "--exclude" -> excludes.add(value(args, ++i, a));
                 case "--no-delete" -> noDelete = true;
+                case "--hash" -> hash = true;
                 case "--only" -> only = parseOnly(value(args, ++i, a));
                 case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
                 default -> {
@@ -160,7 +162,7 @@ public final class Main {
 
         KeyFile key = new KeyFile(keyPath);
         SyncService service = new SyncService(key, store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
-        SyncPlan plan = service.plan(localRoot, remotePath, new PlanOptions(excludes, noDelete, only), listener);
+        SyncPlan plan = service.plan(localRoot, remotePath, new PlanOptions(excludes, noDelete, only, hash), listener);
 
         Path file = Path.of(outFile != null ? outFile : PlanFile.defaultFileName(plan));
         PlanFile.write(plan, file);
@@ -169,8 +171,8 @@ public final class Main {
         for (String w : plan.warnings()) {
             err.println("WARNING: " + w);
         }
-        out.printf("Plan: %d move, %d upload, %d update, %d delete%n",
-                plan.count(Action.Type.MOVE), plan.count(Action.Type.UPLOAD),
+        out.printf("Plan: %d move, %d retime, %d upload, %d update, %d delete%n",
+                plan.count(Action.Type.MOVE), plan.count(Action.Type.RETIME), plan.count(Action.Type.UPLOAD),
                 plan.count(Action.Type.UPDATE), plan.count(Action.Type.DELETE));
         out.println("Plan written to " + file.toAbsolutePath());
         if (!plan.isEmpty()) {
@@ -276,8 +278,9 @@ public final class Main {
             out.println("Nothing to do.");
             return 0;
         }
-        out.printf("Will run: %d move, %d upload, %d update, %d delete%n", count(toRun, Action.Type.MOVE),
-                count(toRun, Action.Type.UPLOAD), count(toRun, Action.Type.UPDATE), count(toRun, Action.Type.DELETE));
+        out.printf("Will run: %d move, %d retime, %d upload, %d update, %d delete%n", count(toRun, Action.Type.MOVE),
+                count(toRun, Action.Type.RETIME), count(toRun, Action.Type.UPLOAD), count(toRun, Action.Type.UPDATE),
+                count(toRun, Action.Type.DELETE));
         out.print("Apply these changes to OneDrive [" + plan.remotePath() + "]? [y/N] ");
         out.flush();
         String answer = stdin.readLine();

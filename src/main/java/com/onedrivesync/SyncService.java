@@ -1,5 +1,6 @@
 package com.onedrivesync;
 
+import com.onedrivesync.crypto.ContentHash;
 import com.onedrivesync.crypto.FileHeader;
 import com.onedrivesync.crypto.KeySet;
 import com.onedrivesync.crypto.NameCipher;
@@ -8,10 +9,12 @@ import com.onedrivesync.exec.ExecutionResult;
 import com.onedrivesync.exec.Executor;
 import com.onedrivesync.local.ExcludeMatcher;
 import com.onedrivesync.local.LocalScanner;
+import com.onedrivesync.model.Entries;
 import com.onedrivesync.model.Entries.FileEntry;
 import com.onedrivesync.model.NameCodec;
 import com.onedrivesync.plan.Action;
 import com.onedrivesync.plan.Differ;
+import com.onedrivesync.plan.LocalHashes;
 import com.onedrivesync.plan.ParsedPlan;
 import com.onedrivesync.plan.PlanOptions;
 import com.onedrivesync.plan.SyncPlan;
@@ -33,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Entry point of the core for the {@code plan} and {@code apply} phases. */
 public final class SyncService {
@@ -139,7 +143,8 @@ public final class SyncService {
             throws IOException {
         Scan scan = scan(localRoot, remotePath, options.excludes(), 0, null, listener);
 
-        List<Action> actions = new ArrayList<>(Differ.diff(scan.local(), scan.snapshot()));
+        List<Action> actions = new ArrayList<>(Differ.diff(scan.local(), scan.snapshot(),
+                options.hash() ? localHashes(localRoot, scan.keys(), listener) : null));
         actions.removeIf(a -> !options.allows(a.type()));
 
         List<String> warnings = new ArrayList<>();
@@ -160,7 +165,31 @@ public final class SyncService {
 
         return new SyncPlan(localRoot.toAbsolutePath().normalize().toString(), remotePath,
                 LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS), options.excludes(),
-                scan.iterations(), scan.kdfSalt(), scan.keys().check(), List.copyOf(actions), List.copyOf(warnings));
+                scan.iterations(), scan.kdfSalt(), scan.keys().check(), List.copyOf(actions), List.copyOf(warnings),
+                options.hash());
+    }
+
+    /** Hashes local files in parallel (the work is mostly disk reads). */
+    private static LocalHashes localHashes(Path localRoot, KeySet keys, ProgressListener listener) {
+        return files -> {
+            Map<String, String> result = new ConcurrentHashMap<>();
+            if (files.isEmpty()) {
+                return result;
+            }
+            listener.info("Hashing " + files.size() + " local files ...");
+            try {
+                files.parallelStream().forEach(f -> {
+                    try {
+                        result.put(Entries.key(f.path()), ContentHash.of(localRoot.resolve(f.path()), keys));
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                });
+            } catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
+            return result;
+        };
     }
 
     /**
@@ -216,7 +245,8 @@ public final class SyncService {
         Path localRoot = Path.of(plan.localRoot());
         Scan scan = scan(localRoot, plan.remotePath(), plan.excludes(), plan.kdfIterations(), plan.kdfSalt(), listener);
 
-        List<Action> fresh = Differ.diff(scan.local(), scan.snapshot());
+        List<Action> fresh = Differ.diff(scan.local(), scan.snapshot(),
+                plan.hash() ? localHashes(localRoot, scan.keys(), listener) : null);
         Map<String, Action> byFullKey = new HashMap<>();
         Set<String> identities = new HashSet<>();
         for (Action a : fresh) {

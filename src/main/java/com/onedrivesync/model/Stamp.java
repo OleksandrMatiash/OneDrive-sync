@@ -4,12 +4,13 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 
 /**
- * File timestamp as stored in remote names: {@code max(creationTime, lastModifiedTime)} in the
- * machine's local time, formatted {@code yyyy-MM-dd_HH-mm-ss}. Stamps are compared as strings.
+ * File timestamp as stored in remote names: the last modified time in UTC, formatted
+ * {@code yyyy-MM-dd_HH-mm-ss} (whole seconds). UTC keeps names independent of the machine's time zone
+ * and daylight saving. Stamps are compared as strings.
  */
 public final class Stamp {
 
@@ -19,18 +20,16 @@ public final class Stamp {
     }
 
     public static String of(BasicFileAttributes attrs) {
-        Instant created = attrs.creationTime().toInstant();
-        Instant modified = attrs.lastModifiedTime().toInstant();
-        return format(created.isAfter(modified) ? created : modified);
+        return format(attrs.lastModifiedTime().toInstant());
     }
 
     public static String format(Instant instant) {
-        return FORMAT.format(instant.atZone(ZoneId.systemDefault()));
+        return FORMAT.format(instant.atOffset(ZoneOffset.UTC));
     }
 
-    /** The instant a stamp stands for, in the machine's local time zone (the reverse of {@link #format}). */
+    /** The instant a stamp stands for (the reverse of {@link #format}). */
     public static FileTime toFileTime(String stamp) {
-        return FileTime.from(LocalDateTime.parse(stamp, FORMAT).atZone(ZoneId.systemDefault()).toInstant());
+        return FileTime.from(LocalDateTime.parse(stamp, FORMAT).toInstant(ZoneOffset.UTC));
     }
 
     /** Cheap shape check: {@code yyyy-MM-dd_HH-mm-ss}. */

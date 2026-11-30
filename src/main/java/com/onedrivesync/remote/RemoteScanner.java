@@ -106,7 +106,8 @@ public final class RemoteScanner {
                 continue;
             }
             fileItems.put(Entries.key(path), it);
-            FileEntry prev = files.put(Entries.key(path), new FileEntry(path, file.get().size(), file.get().stamp()));
+            FileEntry prev = files.put(Entries.key(path),
+                    new FileEntry(path, file.get().size(), file.get().stamp(), file.get().hash()));
             if (prev != null) {
                 listener.warn("Remote has two versions of the same file: " + path
                         + " (an earlier interrupted update?)");

@@ -5,16 +5,20 @@ import com.onedrivesync.model.Entries.FileEntry;
 import com.onedrivesync.plan.Action.Delete;
 import com.onedrivesync.plan.Action.DeleteFolder;
 import com.onedrivesync.plan.Action.Move;
+import com.onedrivesync.plan.Action.Retime;
 import com.onedrivesync.plan.Action.Update;
 import com.onedrivesync.plan.Action.Upload;
 import com.onedrivesync.remote.RemoteScanner;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -102,6 +106,68 @@ class DifferTest {
                 remote(f("o.bin", 5000, T1)));
         assertEquals(3, ambiguous.size());
         assertTrue(ambiguous.stream().noneMatch(a -> a instanceof Move));
+    }
+
+    // ---- content hashes ----
+
+    private static final String H1 = "1111111111111111";
+    private static final String H2 = "2222222222222222";
+
+    private static FileEntry fh(String path, long size, String stamp, String hash) {
+        return new FileEntry(path, size, stamp, hash);
+    }
+
+    /** Local hashes by path; counts how many files had to be hashed. */
+    private static LocalHashes hashes(Map<String, String> byPath, AtomicInteger hashed) {
+        return files -> {
+            Map<String, String> result = new HashMap<>();
+            for (FileEntry f : files) {
+                hashed.incrementAndGet();
+                result.put(Entries.key(f.path()), byPath.get(f.path()));
+            }
+            return result;
+        };
+    }
+
+    @Test
+    void sameContentWithADifferentTimestampIsOnlyRetimed() throws IOException {
+        var hashed = new AtomicInteger();
+        var actions = Differ.diff(files(f("a.txt", 10, T2)), remote(fh("a.txt", 10, T1, H1)),
+                hashes(Map.of("a.txt", H1), hashed));
+        assertEquals(List.of(new Retime("a.txt", 10, T1, T2)), actions);
+        assertEquals(1, hashed.get());
+    }
+
+    @Test
+    void differentContentWithTheSameSizeAndTimestampIsAnUpdate() throws IOException {
+        var actions = Differ.diff(files(f("a.txt", 10, T1)), remote(fh("a.txt", 10, T1, H1)),
+                hashes(Map.of("a.txt", H2), new AtomicInteger()));
+        assertEquals(List.of(new Update("a.txt", 10, T1, T1)), actions);
+    }
+
+    @Test
+    void identicalFilesAreUnchangedAndDifferentSizesAreNotHashed() throws IOException {
+        var hashed = new AtomicInteger();
+        var actions = Differ.diff(files(f("same.txt", 10, T1), f("grown.txt", 11, T1)),
+                remote(fh("same.txt", 10, T1, H1), fh("grown.txt", 10, T1, H1)),
+                hashes(Map.of("same.txt", H1), hashed));
+        assertEquals(List.of(new Update("grown.txt", 11, T1, T1)), actions);
+        assertEquals(1, hashed.get(), "only same.txt needs a hash");
+    }
+
+    @Test
+    void withHashesAMovedFileMayHaveANewTimestamp() throws IOException {
+        var actions = Differ.diff(files(f("New/b.bin", 5000, T2)), remote(fh("Old/b.bin", 5000, T1, H1)),
+                hashes(Map.of("New/b.bin", H1), new AtomicInteger()));
+        assertEquals(List.of(new Move("Old/b.bin", "New/b.bin", 5000, T2), new DeleteFolder("Old", 0, List.of())),
+                actions);
+    }
+
+    @Test
+    void withHashesEqualSizeAndTimestampIsNotEnoughForAMove() throws IOException {
+        var actions = Differ.diff(files(f("x.bin", 5000, T1)), remote(fh("y.bin", 5000, T1, H1)),
+                hashes(Map.of("x.bin", H2), new AtomicInteger()));
+        assertEquals(List.of(new Upload("x.bin", 5000, T1), new Delete("y.bin", 5000)), actions);
     }
 
     @Test
