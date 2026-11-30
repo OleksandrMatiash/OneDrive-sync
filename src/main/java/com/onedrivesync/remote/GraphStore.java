@@ -16,6 +16,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.LongConsumer;
 
 /**
  * {@link RemoteStore} on Microsoft Graph (OneDrive for Business). Uses a recursive {@code children}
@@ -30,6 +31,11 @@ public final class GraphStore implements RemoteStore {
 
     public GraphStore(GraphClient client) {
         this.client = client;
+    }
+
+    /** Sends retry and throttling messages of the HTTP client to the listener (they go to the log). */
+    public void setListener(com.onedrivesync.ProgressListener listener) {
+        client.setListener(listener);
     }
 
     private record Folder(String relPath, String childrenUrl) {
@@ -111,8 +117,8 @@ public final class GraphStore implements RemoteStore {
 
     /** Files below this size go up in a single PUT, larger ones through an upload session. */
     private static final long SMALL_LIMIT = 4L * 1024 * 1024;
-    /** Upload fragment size: 10 MiB, a multiple of 320 KiB as Graph requires. */
-    private static final int FRAGMENT = 32 * 320 * 1024;
+    /** Upload fragment size: 5 MiB, a multiple of 320 KiB as Graph requires. Small enough for smooth progress. */
+    private static final int FRAGMENT = 16 * 320 * 1024;
     private static final String JSON_TYPE = "application/json";
 
     private final Map<String, String> folderIds = new HashMap<>();
@@ -173,25 +179,47 @@ public final class GraphStore implements RemoteStore {
     }
 
     @Override
-    public void createFile(String folderId, String name, long size, InputStream data) throws IOException {
+    public void createFile(String folderId, String name, long size, InputStream data, LongConsumer onBytes)
+            throws IOException {
+        // The name carries size, timestamp and hash, so an item with this name holds exactly this content.
+        // "replace" (not "fail") is therefore safe, and it is needed: an upload that was aborted or killed
+        // can leave an invisible placeholder under the name, which makes "fail" answer 409 nameAlreadyExists.
         String base = itemUrl(folderId) + ":/" + enc(name) + ":";
         if (size < SMALL_LIMIT) {
-            putSmall(base + "/content?@microsoft.graph.conflictBehavior=fail", size, data);
-        } else {
-            uploadSession(base + "/createUploadSession", "fail", size, data);
+            putSmall(base + "/content?@microsoft.graph.conflictBehavior=replace", size, data, onBytes, true);
+            return;
+        }
+        try {
+            uploadSession(base + "/createUploadSession", "replace", size, data, onBytes, true);
+        } catch (NameTakenException e) {
+            // still refused: find whatever holds the name and upload over it by id
+            JsonNode existing = client.getJson(itemUrl(folderId) + ":/" + enc(name) + "?$select=id");
+            if (existing == null || !existing.hasNonNull("id")) {
+                throw e;
+            }
+            uploadSession(itemUrl(existing.get("id").asText()) + "/createUploadSession", "replace", size, data,
+                    onBytes, false);
+        }
+    }
+
+    /** The server refused to create the upload session because the name is taken (HTTP 409). */
+    private static final class NameTakenException extends IOException {
+        NameTakenException(String message) {
+            super(message);
         }
     }
 
     @Override
-    public void replaceContent(Item file, long size, InputStream data) throws IOException {
+    public void replaceContent(Item file, long size, InputStream data, LongConsumer onBytes) throws IOException {
         if (size < SMALL_LIMIT) {
-            putSmall(itemUrl(file.id()) + "/content", size, data);
+            putSmall(itemUrl(file.id()) + "/content", size, data, onBytes, false);
         } else {
-            uploadSession(itemUrl(file.id()) + "/createUploadSession", "replace", size, data);
+            uploadSession(itemUrl(file.id()) + "/createUploadSession", "replace", size, data, onBytes, false);
         }
     }
 
-    private void putSmall(String url, long size, InputStream data) throws IOException {
+    private void putSmall(String url, long size, InputStream data, LongConsumer onBytes, boolean isNew)
+            throws IOException {
         byte[] bytes = data.readAllBytes();
         if (bytes.length != size) {
             throw new IOException("Expected " + size + " bytes but the source gave " + bytes.length);
@@ -200,18 +228,47 @@ public final class GraphStore implements RemoteStore {
         if (!r.ok()) {
             throw r.error("Upload");
         }
+        verifyStored(r, size, isNew);
+        onBytes.accept(size);
     }
 
-    private void uploadSession(String createUrl, String conflictBehavior, long size, InputStream data)
-            throws IOException {
+    /**
+     * Checks the item that the server created or updated: its stored size must be what was sent. A file
+     * with the wrong size is removed (when it is new), so that it is never mistaken for a finished upload.
+     */
+    private void verifyStored(GraphClient.Reply reply, long expected, boolean isNew) throws IOException {
+        JsonNode item = reply.json();
+        if (item == null || !item.hasNonNull("size")) {
+            return; // the server did not say; the next scan compares the stored size with the name anyway
+        }
+        long stored = item.get("size").asLong();
+        if (stored == expected) {
+            return;
+        }
+        if (isNew && item.hasNonNull("id")) {
+            try {
+                client.request("DELETE", itemUrl(item.get("id").asText()), null, null, Map.of(), true);
+            } catch (IOException ignored) {
+                // the next scan notices the wrong size and plans the file again
+            }
+        }
+        throw new IOException("OneDrive stored " + stored + " bytes instead of " + expected);
+    }
+
+    private void uploadSession(String createUrl, String conflictBehavior, long size, InputStream data,
+                               LongConsumer onBytes, boolean isNew) throws IOException {
         byte[] body = GraphClient.jsonBytes(Map.of("item", Map.of("@microsoft.graph.conflictBehavior", conflictBehavior)));
         GraphClient.Reply session = client.request("POST", createUrl, body, JSON_TYPE, Map.of(), true);
         if (!session.ok()) {
+            if (session.status() == 409) {
+                throw new NameTakenException(session.error("Creating the upload session").getMessage());
+            }
             throw session.error("Creating the upload session");
         }
         String uploadUrl = session.json().get("uploadUrl").asText();
         try {
             long offset = 0;
+            GraphClient.Reply last = null;
             while (offset < size) {
                 int len = (int) Math.min(FRAGMENT, size - offset);
                 byte[] fragment = data.readNBytes(len);
@@ -225,18 +282,48 @@ public final class GraphStore implements RemoteStore {
                 if (!r.ok()) {
                     throw r.error("Uploading a fragment");
                 }
+                last = r;
                 offset += len;
+                onBytes.accept(len);
             }
             if (data.read() != -1) {
                 throw new IOException("The source is longer than announced (" + size + " bytes)");
             }
+            // The last fragment's answer describes the finished item: only now is the file complete.
+            if (last != null) {
+                verifyStored(last, size, isNew);
+            }
         } catch (IOException | RuntimeException e) {
+            cancelSession(uploadUrl);
+            throw e;
+        }
+    }
+
+    /**
+     * Cancels an unfinished upload session so that no placeholder stays behind. On an abort the calling
+     * thread is interrupted, which would make any HTTP call fail at once, so the request goes through a
+     * helper thread. It waits a few seconds at most; a session that is not cancelled expires by itself, and
+     * the next upload replaces whatever placeholder is left.
+     */
+    private void cancelSession(String uploadUrl) {
+        Thread helper = new Thread(() -> {
             try {
                 client.request("DELETE", uploadUrl, null, null, Map.of(), false);
-            } catch (IOException ignored) {
-                // the unfinished session expires by itself
+            } catch (IOException | RuntimeException ignored) {
+                // best effort
             }
-            throw e;
+        }, "cancel-upload-session");
+        helper.setDaemon(true);
+        helper.start();
+        boolean interrupted = Thread.interrupted(); // clear the flag so join() can wait
+        try {
+            helper.join(3000);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

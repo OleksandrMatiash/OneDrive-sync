@@ -54,14 +54,16 @@ class SyncServiceTest {
         return new NameCodec(new NameCipher(KeySet.derive(pass, SALT, ITER).nameKey()));
     }
 
-    /** Creates a fake encrypted remote file: a valid header followed by padding. */
+    /** Creates a fake encrypted remote file: a valid header, padded to the stored size the name promises. */
     private void remoteFile(String pass, String relPath, long size, String stamp) throws IOException {
         KeySet keys = KeySet.derive(pass, SALT, ITER);
         Path target = remoteBase().resolve("Backup")
                 .resolve(codec(pass).encodeFilePath(relPath, size, stamp, "0123456789abcdef"));
         Files.createDirectories(target.getParent());
         byte[] header = new FileHeader(1, 20, ITER, SALT, new byte[16], keys.check()).toBytes();
-        Files.write(target, header);
+        byte[] stored = new byte[(int) com.onedrivesync.crypto.ContentCipher.encryptedSize(size)];
+        System.arraycopy(header, 0, stored, 0, header.length);
+        Files.write(target, stored);
     }
 
     private SyncPlan plan(String pass, PlanOptions options) throws IOException {

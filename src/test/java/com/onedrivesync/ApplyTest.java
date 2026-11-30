@@ -4,6 +4,8 @@ import com.onedrivesync.crypto.ContentCipher;
 import com.onedrivesync.crypto.KeySet;
 import com.onedrivesync.crypto.NameCipher;
 import com.onedrivesync.exec.ExecutionResult;
+import com.onedrivesync.exec.ProgressSnapshot;
+import com.onedrivesync.exec.TransferOptions;
 import com.onedrivesync.model.NameCodec;
 import com.onedrivesync.plan.ParsedPlan;
 import com.onedrivesync.plan.PlanFile;
@@ -26,6 +28,7 @@ import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -247,6 +250,184 @@ class ApplyTest {
         assertEquals(0, result.done());
         assertEquals(1, result.skipped());
         assertTrue(result.failures().isEmpty());
+    }
+
+    @Test
+    void progressIsReportedAndEndsComplete() throws IOException {
+        for (int i = 0; i < 6; i++) {
+            write(local().resolve("d/f" + i + ".bin"), 300_000 + i, i);
+        }
+        SyncService.ApplyPreview preview = preview(planFile(plan()), PW);
+        List<ProgressSnapshot> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        ProgressListener listener = new ProgressListener() {
+            @Override
+            public void info(String message) {
+            }
+
+            @Override
+            public void warn(String message) {
+            }
+
+            @Override
+            public void progress(ProgressSnapshot s) {
+                seen.add(s);
+            }
+        };
+
+        ExecutionResult result = service(PW).execute(preview, 3, listener, new CancellationToken());
+
+        assertTrue(result.success(), result.failures().toString());
+        assertFalse(seen.isEmpty(), "at least the final snapshot is published");
+        ProgressSnapshot last = seen.get(seen.size() - 1);
+        assertEquals(6, last.filesDone());
+        assertEquals(6, last.filesTotal());
+        assertEquals(last.bytesTotal(), last.bytesDone());
+        assertEquals(100, last.percent());
+        assertTrue(last.active().isEmpty());
+        long before = -1;
+        for (ProgressSnapshot s : seen) {
+            assertTrue(s.bytesDone() >= before, "bytes never go backwards");
+            before = s.bytesDone();
+        }
+    }
+
+    /** A store that stops a transfer midway, like a killed process or a dropped connection. */
+    private static final class DyingStore extends LocalFolderStore {
+        DyingStore(Path base) {
+            super(base);
+        }
+
+        @Override
+        public void createFile(String folderId, String name, long size, InputStream data,
+                               java.util.function.LongConsumer onBytes) throws IOException {
+            byte[] some = data.readNBytes((int) Math.min(size / 2, 100_000));
+            onBytes.accept(some.length);
+            throw new IOException("connection lost after " + some.length + " bytes");
+        }
+    }
+
+    @Test
+    void aTransferThatDiesHalfwayIsNeitherDoneNorVisibleAndTheNextRunUploadsItAgain() throws IOException {
+        write(local().resolve("big.bin"), 600_000, 1);
+        write(local().resolve("small.txt"), 50, 2);
+        SyncService.ApplyPreview preview = preview(planFile(plan()), PW);
+        SyncService dying = new SyncService(() -> PW, new DyingStore(remoteBase()), null, ITER);
+        // the dying store is a fresh instance, but it talks to the same folder; use the preview of the real one
+        ExecutionResult result = dying.execute(preview, 2, ProgressListener.NONE, new CancellationToken());
+
+        assertEquals(0, result.done());
+        assertEquals(2, result.failures().size());
+        List<RemoteStore.Item> files = new LocalFolderStore(remoteBase()).listRecursive("/Backup").stream()
+                .filter(i -> !i.folder()).toList();
+        assertTrue(files.isEmpty(), "nothing is visible under a final name: " + files);
+
+        SyncPlan again = plan();
+        assertEquals(2, again.count(com.onedrivesync.plan.Action.Type.UPLOAD), "both files are still pending");
+        ExecutionResult second = apply(again);
+        assertTrue(second.success(), second.failures().toString());
+        assertEquals(2, second.done());
+        assertTrue(plan().isEmpty());
+    }
+
+    /** A store whose uploads are slow and can be observed. */
+    private static final class SlowStore extends LocalFolderStore {
+        final java.util.concurrent.CountDownLatch firstStarted = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger finished = new java.util.concurrent.atomic.AtomicInteger();
+
+        SlowStore(Path base) {
+            super(base);
+        }
+
+        @Override
+        public void createFile(String folderId, String name, long size, InputStream data,
+                               java.util.function.LongConsumer onBytes) throws IOException {
+            firstStarted.countDown();
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted", e);
+            }
+            super.createFile(folderId, name, size, data, onBytes);
+            finished.incrementAndGet();
+        }
+    }
+
+    @Test
+    void aGracefulStopFinishesTheRunningUploadAndStartsNoNewOne() throws Exception {
+        for (int i = 0; i < 6; i++) {
+            write(local().resolve("f" + i + ".txt"), 100 + i, i);
+        }
+        SlowStore slow = new SlowStore(remoteBase());
+        SyncService service = new SyncService(() -> PW, slow, null, ITER);
+        SyncService.ApplyPreview preview = service.prepareApply(PlanFile.read(planFile(plan())), ProgressListener.NONE);
+        CancellationToken token = new CancellationToken();
+        Thread stopper = new Thread(() -> {
+            try {
+                slow.firstStarted.await();
+            } catch (InterruptedException e) {
+                return;
+            }
+            token.requestStop();
+        });
+        stopper.start();
+
+        ExecutionResult result = service.execute(preview, 1, ProgressListener.NONE, token);
+        stopper.join();
+
+        assertTrue(result.cancelled());
+        assertEquals(1, result.done(), "the running upload completed");
+        assertEquals(5, result.skipped(), "the rest never started");
+        assertEquals(0, result.aborted());
+        assertEquals(1, slow.finished.get());
+        assertEquals(5, plan().count(com.onedrivesync.plan.Action.Type.UPLOAD), "five files are still pending");
+    }
+
+    @Test
+    void anAbortInterruptsRunningUploadsAndLeavesNothingHalfDone() throws Exception {
+        for (int i = 0; i < 4; i++) {
+            write(local().resolve("f" + i + ".txt"), 100 + i, i);
+        }
+        SlowStore slow = new SlowStore(remoteBase());
+        SyncService service = new SyncService(() -> PW, slow, null, ITER);
+        SyncService.ApplyPreview preview = service.prepareApply(PlanFile.read(planFile(plan())), ProgressListener.NONE);
+        CancellationToken token = new CancellationToken();
+        Thread stopper = new Thread(() -> {
+            try {
+                slow.firstStarted.await();
+            } catch (InterruptedException e) {
+                return;
+            }
+            token.requestStop();
+            token.requestStop();
+        });
+        stopper.start();
+
+        ExecutionResult result = service.execute(preview, 2, ProgressListener.NONE, token);
+        stopper.join();
+
+        assertTrue(result.cancelled());
+        assertEquals(0, result.done());
+        assertTrue(result.aborted() >= 1, "the running uploads were cut off");
+        assertTrue(result.failures().isEmpty(), "aborted transfers are not failures: " + result.failures());
+        assertEquals(4, plan().count(com.onedrivesync.plan.Action.Type.UPLOAD));
+    }
+
+    @Test
+    void bigFilesUseTheirOwnLaneButEverythingIsUploaded() throws IOException {
+        write(local().resolve("big1.bin"), 400_000, 1);
+        write(local().resolve("big2.bin"), 410_000, 2);
+        for (int i = 0; i < 5; i++) {
+            write(local().resolve("s" + i + ".txt"), 100, 10 + i);
+        }
+        SyncService.ApplyPreview preview = preview(planFile(plan()), PW);
+
+        ExecutionResult result = service(PW).execute(preview, new TransferOptions(3, 1, 300_000),
+                ProgressListener.NONE, new CancellationToken());
+
+        assertTrue(result.success(), result.failures().toString());
+        assertEquals(7, result.done());
+        assertTrue(plan().isEmpty());
     }
 
     @Test

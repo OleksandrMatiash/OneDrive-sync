@@ -7,6 +7,7 @@ import com.onedrivesync.crypto.NameCipher;
 import com.onedrivesync.crypto.PasswordProvider;
 import com.onedrivesync.exec.ExecutionResult;
 import com.onedrivesync.exec.Executor;
+import com.onedrivesync.exec.TransferOptions;
 import com.onedrivesync.local.ExcludeMatcher;
 import com.onedrivesync.local.LocalScanner;
 import com.onedrivesync.model.Entries;
@@ -277,9 +278,15 @@ public final class SyncService {
     /** Runs the actions of a preview that the user has approved. */
     public ExecutionResult execute(ApplyPreview preview, int threads, ProgressListener listener,
                                    CancellationToken token) throws IOException {
+        return execute(preview, TransferOptions.withThreads(threads), listener, token);
+    }
+
+    /** Runs the actions of a preview that the user has approved. */
+    public ExecutionResult execute(ApplyPreview preview, TransferOptions options, ProgressListener listener,
+                                   CancellationToken token) throws IOException {
         Scan s = preview.scan;
         Executor executor = new Executor(remote, preview.localRoot, preview.remotePath, s.keys(), s.iterations(),
                 s.kdfSalt(), s.codec(), s.snapshot(), listener);
-        return executor.execute(preview.toRun, threads, token);
+        return executor.execute(preview.toRun, options, token);
     }
 }

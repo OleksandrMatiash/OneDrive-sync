@@ -53,8 +53,8 @@ The caller supplies a `PasswordProvider` (which reads the key file) and an `Auth
 
 ```
 OneDriveSync plan    <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob] [--no-delete] [--only upload,update,move,retime,delete] [--hash]
-OneDriveSync apply   [<plan.txt>] [--threads N]
-OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
+OneDriveSync apply   [<plan.txt>] [--threads N] [--big-threads B] [--big-threshold-mb M] [--verbose]
+OneDriveSync restore <oneDrivePath> <localPath> [--threads N] [--big-threads B] [--big-threshold-mb M] [--verbose]
 OneDriveSync verify  <localPath> <oneDrivePath> [--sample N] [--path sub]
 OneDriveSync init
 ```
@@ -69,11 +69,11 @@ Syncing is split into two commands: **`plan`** (read-only) and **`apply`** (the 
   - Patterns are globs relative to `<localPath>`, matched case-insensitively. A pattern ending in `/` excludes a whole folder. Examples: `--exclude "Temp/"`, `--exclude "**/*.tmp"`, `--exclude "Photos/2024/raw/"`.
   - Excluded paths are ignored **on both sides**: they are never uploaded, and copies already in OneDrive are never deleted or moved.
   - The plan file header records the patterns, and `apply` uses the same ones for its fresh scan.
-- **`apply`** reads the plan file, does a **fresh scan** of both sides, and runs only the actions that are both in the file and in the fresh plan (§8a). It shows a summary and asks `[y/N]` before running anything. If no plan file is given, it asks for one in the console, offering the newest `OneDriveSync-plan-*.txt` of the current folder as the default (press Enter to accept; surrounding quotes from a dragged file are removed). `--threads N` (1–16, default 4) sets the number of parallel transfers. Individual failures are reported at the end and do not stop the other actions; the exit code is 1 if anything failed or the run was cancelled (Ctrl-C starts nothing new).
+- **`apply`** reads the plan file, does a **fresh scan** of both sides, and runs only the actions that are both in the file and in the fresh plan (§8a). It shows a summary and asks `[y/N]` before running anything. If no plan file is given, it asks for one in the console, offering the newest `OneDriveSync-plan-*.txt` of the current folder as the default (press Enter to accept; surrounding quotes from a dragged file are removed).   `--threads N` (1–16, default 4) sets the number of parallel transfers; `--big-threads B` (default 2) of them take big files first and `--big-threshold-mb M` (default 100) says what "big" is (§10). All three can also be set in `OneDriveSync.properties` (`threads`, `bigThreads`, `bigThresholdMb`) or by `ONEDRIVESYNC_THREADS` / `ONEDRIVESYNC_BIG_THREADS` / `ONEDRIVESYNC_BIG_THRESHOLD_MB`; the command-line option wins. Individual failures are reported at the end and do not stop the other actions; the exit code is 1 if anything failed or the run was stopped. While it runs, one status line is redrawn every 2 seconds (§10a), and **Ctrl-C once stops after the running transfers finish, Ctrl-C twice aborts at once**. `--verbose` also prints the per-file lines, which otherwise go only to the log file (§10a).
   - It refuses to run if the key file no longer matches the plan's `check`, or if the OneDrive data was created with a different salt than the plan expects (the plan was made while the folder was empty and another run initialised it since): run `plan` again.
   - **`Recover.java` is not uploaded yet.** That step is added together with the recovery tool (§9).
 - **`plan`, `apply`, `restore` and `verify`** never create a missing key file; they stop with an error that suggests `init`.
-- **`restore`** downloads everything below `<oneDrivePath>`, decrypts names and content, and rebuilds the folders under `<localPath>` (created if missing), setting both the created and modified time from the remote name. It needs no confirmation because it never overwrites: an existing local file with the same size and timestamp counts as already restored, one with different content is left alone and reported. Each file is written to a temporary `.odsync-part` file and renamed when complete and verified (the size must match the remote name; a corrupted file fails the AES-GCM check), so an interrupted run leaves no half-written files and can simply be repeated. Failures are reported per file and the exit code is 1; `--threads N` (1–16, default 4) sets the parallel downloads. Empty remote folders are not recreated.
+- **`restore`** downloads everything below `<oneDrivePath>`, decrypts names and content, and rebuilds the folders under `<localPath>` (created if missing), setting both the created and modified time from the remote name. It needs no confirmation because it never overwrites: an existing local file with the same size and timestamp counts as already restored, one with different content is left alone and reported. Each file is written to a temporary `.odsync-part` file and renamed when complete and verified (the size must match the remote name; a corrupted file fails the AES-GCM check), so an interrupted run leaves no half-written files and can simply be repeated. Failures are reported per file and the exit code is 1; `--threads N` (1–16, default 4) sets the parallel downloads (with the same big-file lane as `apply`). Ctrl-C works as in `apply`. Empty remote folders are not recreated.
 - **`verify`** is read-only. It downloads and decrypts the remote files that the plan would consider up to date and compares them byte by byte with the local files. It reports corrupted or undecryptable files, size mismatches, content that differs despite matching size and timestamp, and pending changes. `--sample N` checks N random files; `--path <sub>` checks one subfolder.
 
 ## 4. Authentication
@@ -258,13 +258,37 @@ delete-folder	Old/Drafts/	14 files, 23 MB
 ## 10. Execution
 
 ### Order
-Moves → retimes → uploads → updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file out of it failed.
+Moves → retimes → uploads and updates → deletes → folder deletes. A move always runs before any delete that could remove its source, and a folder is never deleted if moving a file out of it failed.
+
+### Two lanes for transfers
+Uploads and updates run on `--threads N` workers (default 4), split into two lanes:
+- **Big lane:** `--big-threads B` workers (default 2, clamped so that at least one worker is left for small files; 0 turns the lane off). They take files of at least `--big-threshold-mb` (default 100) first, largest first, so a long upload starts early. When no big file is left they help with the small ones.
+- **Small lane:** the other `N − B` workers take small files only, in path order (folder locality helps the folder cache). So at most B big uploads run at once, and a huge file never blocks the small ones.
+Moves, retimes and deletes run on all N workers. Memory use is about N × (one 5 MiB fragment plus the encryption read-ahead).
+
+### Stop and abort (Ctrl-C)
+`CancellationToken` has three states:
+1. **Running.**
+2. **Stopping** (first Ctrl-C): nothing new is started, queued actions are counted as skipped, and the transfers that are running finish. The later phases (deletes) do not start. The status line says how many transfers are being waited for and how much is left.
+3. **Aborting** (second Ctrl-C): the worker threads are interrupted, so running transfers end at once and are reported as "aborted" (not as failures). A third Ctrl-C ends the process immediately.
+Closing the console window or killing the process is the same as an abort that does not get to clean up, and it is safe for the same reason as below.
 
 ### Crash safety
+- **A file counts as synced only when an item with its final name exists and its stored size is `encryptedSize(size in the name)`.** The app guarantees this on both sides:
+  - Files under 4 MiB are one atomic `PUT`; larger ones go through an upload session, whose item appears only when the last fragment has arrived. A transfer that is stopped, aborted, killed or loses its connection therefore leaves nothing under a final name, and its unfinished session expires by itself (it is also deleted on a clean failure).
+  - After the last request the app compares the stored size reported by OneDrive with the expected one; a new file with a wrong size is deleted again and the action fails.
+  - **Placeholders:** an upload session that was aborted or killed can leave an invisible placeholder under the final name (not listed by the scan). New files are therefore created with `conflictBehavior=replace`, never `fail`: the name carries size, timestamp and hash, so an item with that name can only hold this content. If the server still answers `409 nameAlreadyExists`, the app looks the name up and uploads over that item by id. On a failure or abort the session is cancelled with a `DELETE` on its URL, sent from a helper thread because the aborted worker thread is already interrupted.
+  - Whatever happens, `plan` compares the stored size of every remote file with the size in its name. A mismatch (a partial copy, a damaged file) is reported, never counts as synced, becomes an `update`, and is never used as the source of a `move`.
+  - The offline test store (`LocalFolderStore`) writes to a `.odsync-part` file and renames it, so it has the same property.
+- **No resume inside a file.** An interrupted large file is uploaded again from the beginning on the next `apply`.
 - **Update:** upload the new content to the existing item id, then rename it to the new `size timestamp hash` suffix. If the app crashes in between, the old name still carries the old metadata, so the next run simply repeats the update. OneDrive keeps the version history.
-- **Upload sessions:** invisible until complete, so an interrupted upload leaves nothing behind.
-- **Before each upload**, check the local size and timestamp again. If the file changed since the scan, skip it and report it.
-- **Re-running is safe.** After any failure, simply run the command again.
+- **Before each upload**, check the local size and timestamp again. If the file changed since the scan, skip it and report it. If the content changes while it is being read, the upload fails before the last fragment is sent.
+- **Re-running is safe.** After any failure, stop or abort, run `apply` with the same plan file (or `plan` and `apply`) again: finished actions are "no longer needed", and the rest is done.
+
+### 10a. Progress and log
+- **Progress:** the core keeps counters (`ProgressTracker`) and publishes an immutable `ProgressSnapshot` to `ProgressListener.progress` every 2 seconds and once at the end. A file counts as done only when it is complete; the bytes of a file that fails or is skipped are taken back from the totals. Bytes are counted when OneDrive has accepted a fragment, not when they are read. The snapshot has bytes done/total, files done/total, percent, speed (smoothed over about 10 s), elapsed time, the transfers in flight, and an ETA. The ETA is the larger of "bytes left / byte rate" and "files left / file rate" (many small files are limited by per-file overhead), and it is not shown for the first 10 seconds.
+- **Console (`cli.ConsoleProgress`, the only code that prints):** one ASCII status line redrawn in place with `\r` (works in cmd, PowerShell and Windows Terminal; at most 78 characters, so it never wraps), e.g. `[##########----------] 52% 10.4/19.9 GB 8,412/16,100 files 11.2 MB/s ETA 0:14:32 (4 active)`. Messages are printed above it under one lock. When the output is redirected, no redraw happens and a plain line is printed every 30 seconds. In classic cmd, clicking into the window starts text selection (QuickEdit) and pauses the output; the app prints a reminder.
+- **Log file:** every run of `plan`, `apply` and `restore` writes `OneDriveSync-<command>-<yyyy-MM-dd_HH-mm-ss>.log` (start time of the process) to the `logs` folder of the application folder (`logDir` / `ONEDRIVESYNC_LOG_DIR` change it). It is never overwritten, written by a background thread and flushed every second. It holds the command line, the settings, every message including one line per uploaded, updated, moved or deleted file, skips with their reasons, failures with stack traces, retries and throttling, Ctrl-C events, a progress line every 30 seconds and the summary. Upload URLs (query part) and bearer tokens are removed; the passphrase and the tokens are never logged. The console shows only warnings, failures and the status line, unless `--verbose` is given.
 
 ## 11. Performance
 
@@ -272,7 +296,7 @@ Moves → retimes → uploads → updates → deletes → folder deletes. A move
 |---|---|
 | Local scan | `Files.walkFileTree` (on Windows, attributes come with the directory listing). Exclusions: `Thumbs.db`, `desktop.ini`, `~$*`, the key file, and `--exclude` globs. |
 | Remote scan | On Business, delta queries have historically worked only on the drive root. Default: a recursive `children` listing, 8 folders in parallel, with `$select=id,name,size,folder,parentReference`. Optional: a root delta with a cached `deltaLink`. Verify which works on the target tenant. |
-| Transfers | A pool of 4–6 parallel transfers. Files under 4 MiB use a single `PUT`; larger ones use an upload session with ~10 MiB fragments (a multiple of 320 KiB). |
+| Transfers | `--threads` workers in two lanes (§10). Files under 4 MiB use a single `PUT`; larger ones use an upload session with 5 MiB fragments (a multiple of 320 KiB), which also gives smooth progress. |
 | Folders | Parent folders are created explicitly (one `POST children` per missing level, remembered for the run), and files are then uploaded by parent id: `PUT /items/{parentId}:/{name}:/content`. |
 | Small operations | Moves, renames and deletes are single requests that run on the same parallel pool. (`$batch`, 20 requests per call, is a possible later optimisation.) |
 | Throttling | Honor `Retry-After` on 429 and 503, with exponential backoff. |

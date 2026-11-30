@@ -2,16 +2,22 @@ package com.onedrivesync.remote;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.LongConsumer;
 import java.util.stream.Stream;
 
 /** A {@link RemoteStore} backed by a local folder; lets the whole pipeline run offline. */
-public final class LocalFolderStore implements RemoteStore {
+public class LocalFolderStore implements RemoteStore {
+
+    /** Suffix of a file that is still being written; such files are invisible to {@link #listRecursive}. */
+    public static final String PART_SUFFIX = ".odsync-part";
 
     private final Path base;
 
@@ -29,7 +35,7 @@ public final class LocalFolderStore implements RemoteStore {
         List<Item> items = new ArrayList<>();
         try (Stream<Path> walk = Files.walk(root)) {
             for (Path p : (Iterable<Path>) walk::iterator) {
-                if (p.equals(root)) {
+                if (p.equals(root) || p.getFileName().toString().endsWith(PART_SUFFIX)) {
                     continue;
                 }
                 String rel = root.relativize(p).toString().replace('\\', '/');
@@ -59,21 +65,45 @@ public final class LocalFolderStore implements RemoteStore {
     }
 
     @Override
-    public void createFile(String folderId, String name, long size, InputStream data) throws IOException {
+    public void createFile(String folderId, String name, long size, InputStream data, LongConsumer onBytes)
+            throws IOException {
         Path target = Path.of(folderId).resolve(name);
-        long written = Files.copy(data, target); // fails if the file exists
-        if (written != size) {
-            Files.deleteIfExists(target);
-            throw new IOException("Expected " + size + " bytes but got " + written);
+        if (Files.exists(target)) {
+            throw new FileAlreadyExistsException(target.toString());
         }
+        store(target, size, data, onBytes, false);
     }
 
     @Override
-    public void replaceContent(Item file, long size, InputStream data) throws IOException {
-        Path target = Path.of(file.id());
-        long written = Files.copy(data, target, StandardCopyOption.REPLACE_EXISTING);
-        if (written != size) {
-            throw new IOException("Expected " + size + " bytes but got " + written);
+    public void replaceContent(Item file, long size, InputStream data, LongConsumer onBytes) throws IOException {
+        store(Path.of(file.id()), size, data, onBytes, true);
+    }
+
+    /** Writes to a temporary file and renames it when complete, so a half-written file is never visible. */
+    private static void store(Path target, long size, InputStream data, LongConsumer onBytes, boolean replace)
+            throws IOException {
+        Path part = target.resolveSibling(target.getFileName() + PART_SUFFIX);
+        try {
+            long written = 0;
+            try (OutputStream out = Files.newOutputStream(part)) {
+                byte[] buf = new byte[256 * 1024];
+                int n;
+                while ((n = data.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    written += n;
+                    onBytes.accept(n);
+                }
+            }
+            if (written != size) {
+                throw new IOException("Expected " + size + " bytes but got " + written);
+            }
+            if (replace) {
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } else {
+                Files.move(part, target, StandardCopyOption.ATOMIC_MOVE);
+            }
+        } finally {
+            Files.deleteIfExists(part);
         }
     }
 

@@ -2,6 +2,7 @@ package com.onedrivesync.remote;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.onedrivesync.ProgressListener;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -28,9 +29,21 @@ public final class GraphClient {
             .connectTimeout(Duration.ofSeconds(30))
             .build();
     private final TokenSource tokens;
+    private volatile ProgressListener listener = ProgressListener.NONE;
 
     public GraphClient(TokenSource tokens) {
         this.tokens = tokens;
+    }
+
+    /** Receives a debug line for every retry (throttling, server errors, network errors). */
+    public void setListener(ProgressListener listener) {
+        this.listener = listener == null ? ProgressListener.NONE : listener;
+    }
+
+    /** The URL without its query part: upload URLs are pre-authenticated and must not be logged. */
+    private static String safe(String url) {
+        int q = url.indexOf('?');
+        return q < 0 ? url : url.substring(0, q);
     }
 
     /** GET returning parsed JSON, or {@code null} on 404. */
@@ -156,8 +169,10 @@ public final class GraphClient {
     private <T> HttpResponse<T> send(RequestFactory request, HttpResponse.BodyHandler<T> handler) throws IOException {
         long backoffMs = 1000;
         for (int attempt = 1; ; attempt++) {
+            HttpRequest current = null;
             try {
-                HttpResponse<T> resp = http.send(request.create(), handler);
+                current = request.create();
+                HttpResponse<T> resp = http.send(current, handler);
                 int code = resp.statusCode();
                 boolean retryable = code == 429 || code == 503 || code == 502 || code == 504;
                 if (!retryable || attempt == MAX_ATTEMPTS) {
@@ -165,14 +180,18 @@ public final class GraphClient {
                 }
                 long wait = resp.headers().firstValue("Retry-After").map(GraphClient::parseSeconds)
                         .map(s -> s * 1000).orElse(backoffMs);
+                listener.debug("HTTP " + code + " for " + current.method() + " " + safe(current.uri().toString())
+                        + ": retry " + attempt + " in " + wait + " ms");
                 if (resp.body() instanceof InputStream in) {
                     closeQuietly(in);
                 }
                 sleep(wait);
             } catch (IOException e) {
-                if (e instanceof LoginFailure || attempt == MAX_ATTEMPTS) {
+                if (e instanceof LoginFailure || attempt == MAX_ATTEMPTS || Thread.currentThread().isInterrupted()) {
                     throw e;
                 }
+                listener.debug("Network error for " + (current == null ? "request" : current.method() + " "
+                        + safe(current.uri().toString())) + ": " + e + "; retry " + attempt + " in " + backoffMs + " ms");
                 sleep(backoffMs);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

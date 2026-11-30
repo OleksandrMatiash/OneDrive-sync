@@ -1,5 +1,7 @@
 package com.onedrivesync.cli;
 
+import com.onedrivesync.exec.TransferOptions;
+
 import java.io.IOException;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
@@ -27,6 +29,15 @@ final class AppSettings {
             # Leave it as is for "http://localhost" (any free port), or use a fixed one, for example:
             # redirectUri=http://localhost:8080/callback
             redirectUri=http://localhost
+            # Parallel transfers for apply and restore (1-16). Overridden by --threads.
+            # threads=4
+            # How many of those threads take big files first, so one huge upload never blocks the small
+            # ones (0 = no separate lane). Overridden by --big-threads.
+            # bigThreads=2
+            # Files of at least this size (MB) are "big". Overridden by --big-threshold-mb.
+            # bigThresholdMb=100
+            # Folder for the log files (default: the "logs" folder next to the key file).
+            # logDir=
             """;
 
     private final Path appDir;
@@ -75,6 +86,44 @@ final class AppSettings {
 
     String tenantId() {
         return setting("ONEDRIVESYNC_TENANT_ID", "tenantId", "organizations");
+    }
+
+    /** Parallel transfers for {@code apply} and {@code restore}; the {@code --threads} option wins. */
+    int threads() {
+        return intSetting("ONEDRIVESYNC_THREADS", "threads", TransferOptions.DEFAULT_THREADS, 1, 16);
+    }
+
+    /** How many of the threads take big files first (0 = no separate lane). */
+    int bigThreads() {
+        return intSetting("ONEDRIVESYNC_BIG_THREADS", "bigThreads", TransferOptions.DEFAULT_BIG_THREADS, 0, 16);
+    }
+
+    /** Files of at least this many MB count as big. */
+    long bigThresholdMb() {
+        return intSetting("ONEDRIVESYNC_BIG_THRESHOLD_MB", "bigThresholdMb",
+                (int) (TransferOptions.DEFAULT_BIG_THRESHOLD_BYTES / (1024 * 1024)), 1, Integer.MAX_VALUE);
+    }
+
+    /** Folder for the log files (default: {@code logs} in the application folder). */
+    Path logDir() {
+        String v = setting("ONEDRIVESYNC_LOG_DIR", "logDir", null);
+        return v == null ? appDir.resolve("logs") : Path.of(v).toAbsolutePath().normalize();
+    }
+
+    private int intSetting(String env, String key, int fallback, int min, int max) {
+        String v = setting(env, key, null);
+        if (v == null) {
+            return fallback;
+        }
+        try {
+            int n = Integer.parseInt(v);
+            if (n < min || n > max) {
+                throw new IllegalArgumentException(key + " must be between " + min + " and " + max + " (got " + v + ")");
+            }
+            return n;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be a number (got " + v + ")");
+        }
     }
 
     private String setting(String env, String key, String fallback) {

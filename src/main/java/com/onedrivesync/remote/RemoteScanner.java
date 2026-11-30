@@ -1,6 +1,7 @@
 package com.onedrivesync.remote;
 
 import com.onedrivesync.ProgressListener;
+import com.onedrivesync.crypto.ContentCipher;
 import com.onedrivesync.local.ExcludeMatcher;
 import com.onedrivesync.model.Entries;
 import com.onedrivesync.model.Entries.FileEntry;
@@ -29,14 +30,22 @@ public final class RemoteScanner {
      * @param ignored     remote paths that are not part of the encrypted tree
      * @param fileItems   the remote item of each file, by lower-cased decoded path
      * @param folderItems the remote item of each folder in {@code folders}, by lower-cased decoded path
+     * @param damaged     lower-cased decoded paths of files whose stored size does not match the size in
+     *                    their name (partial or damaged uploads); they never count as synced
      */
     public record Snapshot(Map<String, FileEntry> files, Set<String> folders, Set<String> keepFolders,
-                           List<String> ignored, Map<String, Item> fileItems, Map<String, Item> folderItems) {
+                           List<String> ignored, Map<String, Item> fileItems, Map<String, Item> folderItems,
+                           Set<String> damaged) {
+
+        public Snapshot(Map<String, FileEntry> files, Set<String> folders, Set<String> keepFolders,
+                        List<String> ignored, Map<String, Item> fileItems, Map<String, Item> folderItems) {
+            this(files, folders, keepFolders, ignored, fileItems, folderItems, Set.of());
+        }
 
         /** Without the remote handles (enough for diffing). */
         public Snapshot(Map<String, FileEntry> files, Set<String> folders, Set<String> keepFolders,
                         List<String> ignored) {
-            this(files, folders, keepFolders, ignored, Map.of(), Map.of());
+            this(files, folders, keepFolders, ignored, Map.of(), Map.of(), Set.of());
         }
     }
 
@@ -77,6 +86,7 @@ public final class RemoteScanner {
         List<String> ignored = new ArrayList<>();
         Map<String, Item> fileItems = new LinkedHashMap<>();
         Map<String, Item> folderItems = new LinkedHashMap<>();
+        Set<String> damaged = new LinkedHashSet<>();
         for (Item it : items) {
             if (isIgnoredAtRoot(it)) {
                 continue;
@@ -106,6 +116,13 @@ public final class RemoteScanner {
                 continue;
             }
             fileItems.put(Entries.key(path), it);
+            if (it.size() != ContentCipher.encryptedSize(file.get().size())) {
+                // The name promises a complete file, but the stored bytes do not add up (a partial or damaged
+                // file). It must not count as synced: the differ plans an update for it.
+                damaged.add(Entries.key(path));
+                listener.warn("Remote file " + path + " has " + it.size() + " bytes but should have "
+                        + ContentCipher.encryptedSize(file.get().size()) + "; it will be uploaded again.");
+            }
             FileEntry prev = files.put(Entries.key(path),
                     new FileEntry(path, file.get().size(), file.get().stamp(), file.get().hash()));
             if (prev != null) {
@@ -113,7 +130,7 @@ public final class RemoteScanner {
                         + " (an earlier interrupted update?)");
             }
         }
-        return new Snapshot(files, folders, keep, ignored, fileItems, folderItems);
+        return new Snapshot(files, folders, keep, ignored, fileItems, folderItems, damaged);
     }
 
     private static void addWithAncestors(Set<String> keep, String folderPath) {

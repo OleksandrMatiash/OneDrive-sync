@@ -7,6 +7,7 @@ import com.onedrivesync.SyncService;
 import com.onedrivesync.WrongPassphraseException;
 import com.onedrivesync.crypto.KeyFile;
 import com.onedrivesync.exec.ExecutionResult;
+import com.onedrivesync.exec.TransferOptions;
 import com.onedrivesync.plan.Action;
 import com.onedrivesync.plan.ParsedPlan;
 import com.onedrivesync.plan.PlanFile;
@@ -23,10 +24,13 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -39,14 +43,21 @@ public final class Main {
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar plan d:\_OneDrive_ test
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar apply OneDriveSync-plan-2026-11-20_17-29-03.txt
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar restore test D:\Restored
+
+    // apply:  C:\PortablePrograms\jdk-17.0.2\bin\java.exe -Dfile.encoding=UTF-8 -classpath D:\OtherProjects\OneDrive-sync2\target\classes;C:\Users\OleksandrMatiash\.m2\repository\com\fasterxml\jackson\core\jackson-databind\2.20.2\jackson-databind-2.20.2.jar;C:\Users\OleksandrMatiash\.m2\repository\com\fasterxml\jackson\core\jackson-annotations\2.20\jackson-annotations-2.20.jar;C:\Users\OleksandrMatiash\.m2\repository\com\fasterxml\jackson\core\jackson-core\2.20.2\jackson-core-2.20.2.jar com.onedrivesync.cli.Main apply
     private static final String USAGE = """
             Usage:
               OneDriveSync init
               OneDriveSync plan <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob]...
                                 [--no-delete] [--only upload,update,move,retime,delete] [--hash]
-              OneDriveSync apply [<plan.txt>] [--threads N]   (asks for the plan file if omitted)
-              OneDriveSync restore <oneDrivePath> <localPath> [--threads N]
+              OneDriveSync apply [<plan.txt>] [--threads N] [--big-threads B] [--big-threshold-mb M] [--verbose]
+                                 (asks for the plan file if omitted)
+              OneDriveSync restore <oneDrivePath> <localPath> [--threads N] [--big-threads B]
+                                   [--big-threshold-mb M] [--verbose]
               OneDriveSync verify ...   (not implemented yet)
+
+            apply and restore: Ctrl+C once stops after the running transfers finish; Ctrl+C twice aborts at once.
+            Every run writes a log file to the "logs" folder (see logDir in OneDriveSync.properties).
             """;
 
     private Main() {
@@ -93,6 +104,91 @@ public final class Main {
             err.println("Error: " + e.getMessage());
             return 1;
         }
+    }
+
+    // ---- log, console, Ctrl+C ----
+
+    /** The console + log file of one run. The log is named after the start of the process. */
+    private static ConsoleProgress openConsole(AppSettings settings, String command, List<String> args,
+                                               PrintStream out, PrintStream err, boolean verbose,
+                                               RemoteStore store) {
+        FileLog log = FileLog.open(settings.logDir(), command, LocalDateTime.now());
+        if (log == null) {
+            err.println("Warning: cannot create a log file in " + settings.logDir() + "; continuing without it.");
+        }
+        ConsoleProgress console = new ConsoleProgress(out, err, log, System.console() != null, verbose);
+        console.logOnly("INFO", "OneDriveSync " + command + " " + String.join(" ", args));
+        console.logOnly("INFO", "Java " + System.getProperty("java.version") + ", "
+                + System.getProperty("os.name") + ", working folder " + Path.of("").toAbsolutePath());
+        if (store instanceof GraphStore graph) {
+            graph.setListener(console);
+        }
+        return console;
+    }
+
+    /** Logs an error that ends the command, then lets it propagate. */
+    private static void logFailure(ConsoleProgress console, Exception e) {
+        StringWriter sw = new StringWriter();
+        e.printStackTrace(new PrintWriter(sw));
+        console.logOnly("ERROR", sw.toString().trim());
+    }
+
+    /**
+     * First Ctrl+C: stop after the running transfers finish. Second: abort them at once. Third: give up
+     * waiting and exit. If the signal cannot be hooked (a JDK without sun.misc.Signal), the shutdown hook
+     * still aborts when the process is ended.
+     */
+    private static void installInterrupt(CancellationToken token, ConsoleProgress console) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            token.abort();
+            console.logOnly("WARN", "Process is ending");
+            console.close();
+        }));
+        try {
+            Class<?> signalClass = Class.forName("sun.misc.Signal");
+            Class<?> handlerClass = Class.forName("sun.misc.SignalHandler");
+            Object handler = java.lang.reflect.Proxy.newProxyInstance(Main.class.getClassLoader(),
+                    new Class<?>[] {handlerClass}, new java.lang.reflect.InvocationHandler() {
+                        private int presses;
+
+                        @Override
+                        public synchronized Object invoke(Object proxy, java.lang.reflect.Method method, Object[] a) {
+                            if (!method.getName().equals("handle")) {
+                                return null;
+                            }
+                            presses++;
+                            if (presses == 1) {
+                                token.requestStop();
+                                console.logOnly("WARN", "Stop requested (Ctrl+C): finishing the running transfers");
+                            } else if (presses == 2) {
+                                token.requestStop();
+                                console.logOnly("WARN", "Abort requested (Ctrl+C again): interrupting transfers");
+                            } else {
+                                console.logOnly("WARN", "Exiting immediately (third Ctrl+C)");
+                                console.close();
+                                Runtime.getRuntime().halt(130);
+                            }
+                            return null;
+                        }
+                    });
+            signalClass.getMethod("handle", signalClass, handlerClass)
+                    .invoke(null, signalClass.getConstructor(String.class).newInstance("INT"), handler);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            console.logOnly("WARN", "Ctrl+C handling is not available: " + e);
+        }
+    }
+
+    private static TransferOptions transferOptions(AppSettings settings, Integer threads, Integer bigThreads,
+                                                   Long bigThresholdMb) {
+        int t = threads != null ? threads : settings.threads();
+        int b = bigThreads != null ? bigThreads : settings.bigThreads();
+        long mb = bigThresholdMb != null ? bigThresholdMb : settings.bigThresholdMb();
+        return new TransferOptions(t, b, mb * 1024 * 1024);
+    }
+
+    private static String describe(TransferOptions o) {
+        return o.threads() + " threads (" + o.bigThreads() + " for files of " + (o.bigThresholdBytes() >> 20)
+                + " MB or more, " + o.smallThreads() + " for the others)";
     }
 
     private static int init(AppSettings settings, PrintStream out, PrintStream err) throws IOException {
@@ -158,27 +254,47 @@ public final class Main {
         if (store == null) {
             return 1;
         }
-        ProgressListener listener = listener(out, err);
+        ConsoleProgress listener = openConsole(settings, "plan", args, out, err, false, store);
+        try {
+            KeyFile key = new KeyFile(keyPath);
+            SyncService service = new SyncService(key, store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
+            SyncPlan plan = service.plan(localRoot, remotePath, new PlanOptions(excludes, noDelete, only, hash),
+                    listener);
 
-        KeyFile key = new KeyFile(keyPath);
-        SyncService service = new SyncService(key, store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
-        SyncPlan plan = service.plan(localRoot, remotePath, new PlanOptions(excludes, noDelete, only, hash), listener);
+            Path file = Path.of(outFile != null ? outFile : PlanFile.defaultFileName(plan));
+            PlanFile.write(plan, file);
 
-        Path file = Path.of(outFile != null ? outFile : PlanFile.defaultFileName(plan));
-        PlanFile.write(plan, file);
-
-        out.println();
-        for (String w : plan.warnings()) {
-            err.println("WARNING: " + w);
+            out.println();
+            for (String w : plan.warnings()) {
+                err.println("WARNING: " + w);
+                listener.logOnly("WARN", w);
+            }
+            String summary = String.format("Plan: %d move, %d retime, %d upload, %d update, %d delete",
+                    plan.count(Action.Type.MOVE), plan.count(Action.Type.RETIME), plan.count(Action.Type.UPLOAD),
+                    plan.count(Action.Type.UPDATE), plan.count(Action.Type.DELETE));
+            out.println(summary);
+            listener.logOnly("INFO", summary);
+            out.println("Plan written to " + file.toAbsolutePath());
+            listener.logOnly("INFO", "Plan written to " + file.toAbsolutePath());
+            if (!plan.isEmpty()) {
+                out.println("Review it (delete a line or put # in front of it to skip it), then run apply.");
+            }
+            return 0;
+        } catch (IOException | RuntimeException e) {
+            logFailure(listener, e);
+            throw e;
+        } finally {
+            finishConsole(listener, out);
         }
-        out.printf("Plan: %d move, %d retime, %d upload, %d update, %d delete%n",
-                plan.count(Action.Type.MOVE), plan.count(Action.Type.RETIME), plan.count(Action.Type.UPLOAD),
-                plan.count(Action.Type.UPDATE), plan.count(Action.Type.DELETE));
-        out.println("Plan written to " + file.toAbsolutePath());
-        if (!plan.isEmpty()) {
-            out.println("Review it (delete a line or put # in front of it to skip it), then run apply.");
+    }
+
+    /** Closes the log and prints where it is. */
+    private static void finishConsole(ConsoleProgress console, PrintStream out) {
+        java.nio.file.Path log = console.logPath();
+        console.close();
+        if (log != null) {
+            out.println("Log: " + log);
         }
-        return 0;
     }
 
     /** The OneDrive store, or a local folder when {@code localRemote} is given (testing). Null after an error. */
@@ -197,29 +313,21 @@ public final class Main {
         return new GraphStore(new GraphClient(auth::accessToken));
     }
 
-    private static ProgressListener listener(PrintStream out, PrintStream err) {
-        return new ProgressListener() {
-            @Override
-            public void info(String message) {
-                out.println(message);
-            }
-
-            @Override
-            public void warn(String message) {
-                err.println("Warning: " + message);
-            }
-        };
-    }
-
     private static int apply(AppSettings settings, List<String> args, PrintStream out, PrintStream err)
             throws IOException {
         List<String> positional = new ArrayList<>();
         String localRemote = null;
-        int threads = 4;
+        Integer threads = null;
+        Integer bigThreads = null;
+        Long bigThresholdMb = null;
+        boolean verbose = false;
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             switch (a) {
                 case "--threads" -> threads = parseThreads(value(args, ++i, a));
+                case "--big-threads" -> bigThreads = parseBigThreads(value(args, ++i, a));
+                case "--big-threshold-mb" -> bigThresholdMb = parseBigThresholdMb(value(args, ++i, a));
+                case "--verbose" -> verbose = true;
                 case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
                 default -> {
                     if (a.startsWith("--")) {
@@ -232,6 +340,7 @@ public final class Main {
         if (positional.size() > 1) {
             throw new UsageException("apply takes at most one plan file");
         }
+        TransferOptions options = transferOptions(settings, threads, bigThreads, bigThresholdMb);
         Path keyPath = settings.keyPath();
         if (!Files.isRegularFile(keyPath)) {
             err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
@@ -260,62 +369,116 @@ public final class Main {
         if (store == null) {
             return 1;
         }
-        ProgressListener listener = listener(out, err);
-        SyncService service = new SyncService(new KeyFile(keyPath), store, keyPath, SyncService.DEFAULT_KDF_ITERATIONS);
+        ConsoleProgress listener = openConsole(settings, "apply", args, out, err, verbose, store);
+        try {
+            listener.logOnly("INFO", "Plan file " + Path.of(planPath).toAbsolutePath() + ": local " + plan.localRoot()
+                    + ", remote " + plan.remotePath());
+            listener.logOnly("INFO", "Transfers: " + describe(options));
+            SyncService service = new SyncService(new KeyFile(keyPath), store, keyPath,
+                    SyncService.DEFAULT_KDF_ITERATIONS);
 
-        SyncService.ApplyPreview preview = service.prepareApply(plan, listener);
+            SyncService.ApplyPreview preview = service.prepareApply(plan, listener);
 
-        out.println();
-        for (String s : preview.skipped()) {
-            out.println("Skipped - " + s);
-        }
-        if (preview.notInPlan() > 0) {
-            out.println(preview.notInPlan() + " change(s) are not in the plan file (new changes, or lines you removed)."
-                    + " Run plan again to see them.");
-        }
-        List<Action> toRun = preview.toRun();
-        if (toRun.isEmpty()) {
-            out.println("Nothing to do.");
-            return 0;
-        }
-        out.printf("Will run: %d move, %d retime, %d upload, %d update, %d delete%n", count(toRun, Action.Type.MOVE),
-                count(toRun, Action.Type.RETIME), count(toRun, Action.Type.UPLOAD), count(toRun, Action.Type.UPDATE),
-                count(toRun, Action.Type.DELETE));
-        out.print("Apply these changes to OneDrive [" + plan.remotePath() + "]? [y/N] ");
-        out.flush();
-        String answer = stdin.readLine();
-        if (answer == null || !(answer.trim().equalsIgnoreCase("y") || answer.trim().equalsIgnoreCase("yes"))) {
-            out.println("Cancelled. Nothing was changed.");
-            return 0;
-        }
+            out.println();
+            printSkipped(preview.skipped(), out, listener);
+            if (preview.notInPlan() > 0) {
+                String msg = preview.notInPlan() + " change(s) are not in the plan file (new changes, or lines you "
+                        + "removed). Run plan again to see them.";
+                out.println(msg);
+                listener.logOnly("INFO", msg);
+            }
+            List<Action> toRun = preview.toRun();
+            if (toRun.isEmpty()) {
+                out.println("Nothing to do.");
+                listener.logOnly("INFO", "Nothing to do.");
+                return 0;
+            }
+            String will = String.format("Will run: %d move, %d retime, %d upload, %d update, %d delete",
+                    count(toRun, Action.Type.MOVE), count(toRun, Action.Type.RETIME), count(toRun, Action.Type.UPLOAD),
+                    count(toRun, Action.Type.UPDATE), count(toRun, Action.Type.DELETE));
+            out.println(will);
+            listener.logOnly("INFO", will);
+            out.println("Using " + describe(options) + ".");
+            out.print("Apply these changes to OneDrive [" + plan.remotePath() + "]? [y/N] ");
+            out.flush();
+            String answer = stdin.readLine();
+            if (answer == null || !(answer.trim().equalsIgnoreCase("y") || answer.trim().equalsIgnoreCase("yes"))) {
+                out.println("Cancelled. Nothing was changed.");
+                listener.logOnly("INFO", "Cancelled by the user. Nothing was changed.");
+                return 0;
+            }
 
-        CancellationToken token = new CancellationToken();
-        Runtime.getRuntime().addShutdownHook(new Thread(token::cancel));
-        ExecutionResult result = service.execute(preview, threads, listener, token);
+            CancellationToken token = new CancellationToken();
+            installInterrupt(token, listener);
+            out.println("Press Ctrl+C once to stop after the running transfers, twice to abort at once.");
+            if (System.console() != null) {
+                out.println("(Do not click into this window: selecting text pauses the output in classic cmd.)");
+            }
+            long started = System.currentTimeMillis();
+            ExecutionResult result = service.execute(preview, options, listener, token);
+            listener.finish();
 
-        out.println();
-        out.printf("Done: %d completed, %d skipped, %d failed, %s uploaded%n", result.done(), result.skipped(),
-                result.failures().size(), PlanFile.humanSize(result.bytesUploaded()));
-        for (String f : result.failures()) {
-            err.println("FAILED " + f);
+            out.println();
+            String done = String.format("Done: %d completed, %d skipped, %d failed, %d aborted, %s uploaded in %s",
+                    result.done(), result.skipped(), result.failures().size(), result.aborted(),
+                    PlanFile.humanSize(result.bytesUploaded()),
+                    ProgressFormat.duration((System.currentTimeMillis() - started) / 1000));
+            out.println(done);
+            listener.logOnly("INFO", done);
+            for (String f : result.failures()) {
+                err.println("FAILED " + f);
+                listener.logOnly("ERROR", "FAILED " + f);
+            }
+            String hint = null;
+            if (result.cancelled()) {
+                hint = "The run was stopped; files that were not finished will be uploaded again. "
+                        + "Run apply again with the same plan file to finish.";
+            } else if (!result.success()) {
+                hint = "Some actions failed. Run plan and apply again to retry them.";
+            }
+            if (hint != null) {
+                out.println(hint);
+                listener.logOnly("INFO", hint);
+            }
+            return result.success() ? 0 : 1;
+        } catch (IOException | RuntimeException e) {
+            logFailure(listener, e);
+            throw e;
+        } finally {
+            finishConsole(listener, out);
         }
-        if (result.cancelled()) {
-            out.println("The run was cancelled; run plan and apply again to finish.");
-        } else if (!result.success()) {
-            out.println("Some actions failed. Run plan and apply again to retry them.");
+    }
+
+    /** Prints the first few skipped plan lines; all of them go to the log. */
+    private static void printSkipped(List<String> skipped, PrintStream out, ConsoleProgress log) {
+        final int shown = 20;
+        for (int i = 0; i < skipped.size(); i++) {
+            String line = "Skipped - " + skipped.get(i);
+            if (i < shown) {
+                out.println(line);
+            }
+            log.logOnly("INFO", line);
         }
-        return result.success() ? 0 : 1;
+        if (skipped.size() > shown) {
+            out.println("... and " + (skipped.size() - shown) + " more skipped lines (see the log file).");
+        }
     }
 
     private static int restore(AppSettings settings, List<String> args, PrintStream out, PrintStream err)
             throws IOException {
         List<String> positional = new ArrayList<>();
         String localRemote = null;
-        int threads = 4;
+        Integer threads = null;
+        Integer bigThreads = null;
+        Long bigThresholdMb = null;
+        boolean verbose = false;
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             switch (a) {
                 case "--threads" -> threads = parseThreads(value(args, ++i, a));
+                case "--big-threads" -> bigThreads = parseBigThreads(value(args, ++i, a));
+                case "--big-threshold-mb" -> bigThresholdMb = parseBigThresholdMb(value(args, ++i, a));
+                case "--verbose" -> verbose = true;
                 case "--local-remote" -> localRemote = value(args, ++i, a); // testing: a folder plays OneDrive
                 default -> {
                     if (a.startsWith("--")) {
@@ -328,6 +491,7 @@ public final class Main {
         if (positional.size() != 2) {
             throw new UsageException("restore needs <oneDrivePath> and <localPath>");
         }
+        TransferOptions options = transferOptions(settings, threads, bigThreads, bigThresholdMb);
         Path keyPath = settings.keyPath();
         if (!Files.isRegularFile(keyPath)) {
             err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
@@ -337,24 +501,71 @@ public final class Main {
         if (store == null) {
             return 1;
         }
-        ProgressListener listener = listener(out, err);
-        CancellationToken token = new CancellationToken();
-        Runtime.getRuntime().addShutdownHook(new Thread(token::cancel));
-        ExecutionResult result = new RestoreService(new KeyFile(keyPath), store)
-                .restore(positional.get(0), Path.of(positional.get(1)), threads, listener, token);
+        ConsoleProgress listener = openConsole(settings, "restore", args, out, err, verbose, store);
+        try {
+            listener.logOnly("INFO", "Transfers: " + describe(options));
+            CancellationToken token = new CancellationToken();
+            installInterrupt(token, listener);
+            out.println("Press Ctrl+C once to stop after the running transfers, twice to abort at once.");
+            long started = System.currentTimeMillis();
+            ExecutionResult result = new RestoreService(new KeyFile(keyPath), store)
+                    .restore(positional.get(0), Path.of(positional.get(1)), options, listener, token);
+            listener.finish();
 
-        out.println();
-        out.printf("Done: %d restored, %d skipped, %d failed, %s written%n", result.done(), result.skipped(),
-                result.failures().size(), PlanFile.humanSize(result.bytesUploaded()));
-        for (String f : result.failures()) {
-            err.println("FAILED " + f);
+            out.println();
+            String done = String.format("Done: %d restored, %d skipped, %d failed, %d aborted, %s written in %s",
+                    result.done(), result.skipped(), result.failures().size(), result.aborted(),
+                    PlanFile.humanSize(result.bytesUploaded()),
+                    ProgressFormat.duration((System.currentTimeMillis() - started) / 1000));
+            out.println(done);
+            listener.logOnly("INFO", done);
+            for (String f : result.failures()) {
+                err.println("FAILED " + f);
+                listener.logOnly("ERROR", "FAILED " + f);
+            }
+            String hint = null;
+            if (result.cancelled()) {
+                hint = "The run was stopped; run restore again to continue (finished files are skipped).";
+            } else if (!result.success()) {
+                hint = "Some files failed. Run restore again to retry them.";
+            }
+            if (hint != null) {
+                out.println(hint);
+                listener.logOnly("INFO", hint);
+            }
+            return result.success() ? 0 : 1;
+        } catch (IOException | RuntimeException e) {
+            logFailure(listener, e);
+            throw e;
+        } finally {
+            finishConsole(listener, out);
         }
-        if (result.cancelled()) {
-            out.println("The run was cancelled; run restore again to continue (finished files are skipped).");
-        } else if (!result.success()) {
-            out.println("Some files failed. Run restore again to retry them.");
+    }
+
+    private static int parseBigThreads(String v) {
+        int n;
+        try {
+            n = Integer.parseInt(v);
+        } catch (NumberFormatException e) {
+            throw new UsageException("--big-threads needs a number");
         }
-        return result.success() ? 0 : 1;
+        if (n < 0 || n > 16) {
+            throw new UsageException("--big-threads must be between 0 and 16");
+        }
+        return n;
+    }
+
+    private static long parseBigThresholdMb(String v) {
+        long n;
+        try {
+            n = Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            throw new UsageException("--big-threshold-mb needs a number");
+        }
+        if (n < 1) {
+            throw new UsageException("--big-threshold-mb must be at least 1");
+        }
+        return n;
     }
 
     private static int parseThreads(String v) {

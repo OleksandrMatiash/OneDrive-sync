@@ -3,6 +3,7 @@ package com.onedrivesync.remote;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 /**
  * Access to the remote side. Implementations: Microsoft Graph and a local folder (for offline tests).
@@ -42,10 +43,23 @@ public interface RemoteStore {
      * Creates a new file in a folder from exactly {@code size} bytes of {@code data}. Fails if a file
      * of that name exists. Nothing is visible until the whole content has arrived.
      */
-    void createFile(String folderId, String name, long size, InputStream data) throws IOException;
+    default void createFile(String folderId, String name, long size, InputStream data) throws IOException {
+        createFile(folderId, name, size, data, n -> { });
+    }
+
+    /**
+     * Like {@link #createFile(String, String, long, InputStream)}; {@code onBytes} is told how many stored
+     * bytes have reached the other side (called after each fragment that was accepted, not when read).
+     */
+    void createFile(String folderId, String name, long size, InputStream data, LongConsumer onBytes)
+            throws IOException;
 
     /** Replaces the content of an existing file (its id stays the same). */
-    void replaceContent(Item file, long size, InputStream data) throws IOException;
+    default void replaceContent(Item file, long size, InputStream data) throws IOException {
+        replaceContent(file, size, data, n -> { });
+    }
+
+    void replaceContent(Item file, long size, InputStream data, LongConsumer onBytes) throws IOException;
 
     /** Renames a file or folder in place. */
     void rename(Item item, String newName) throws IOException;

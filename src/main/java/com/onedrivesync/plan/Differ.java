@@ -60,6 +60,9 @@ public final class Differ {
             FileEntry r = remote.files().get(Entries.key(l.path()));
             if (r == null) {
                 uploads.add(l);
+            } else if (remote.damaged().contains(Entries.key(l.path()))) {
+                // the stored bytes do not match the name: never "synced", whatever size and time say
+                actions.add(new Update(l.path(), l.size(), r.stamp(), l.stamp()));
             } else if (l.size() != r.size()) {
                 actions.add(new Update(l.path(), l.size(), r.stamp(), l.stamp()));
             } else if (hashes != null) {
@@ -85,8 +88,14 @@ public final class Differ {
             }
         }
 
-        // 3
-        actions.addAll(extractMoves(uploads, deletes, hashes));
+        // 3 (a damaged remote file must not be moved: its content is not worth keeping)
+        List<FileEntry> movable = new ArrayList<>(deletes);
+        movable.removeIf(d -> remote.damaged().contains(Entries.key(d.path())));
+        List<Move> moves = extractMoves(uploads, movable, hashes);
+        for (Move m : moves) {
+            deletes.removeIf(d -> d.path().equals(m.path()));
+        }
+        actions.addAll(moves);
         for (FileEntry u : uploads) {
             actions.add(new Upload(u.path(), u.size(), u.stamp()));
         }
