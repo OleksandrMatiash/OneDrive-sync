@@ -24,8 +24,8 @@ final class AppSettings {
             # clientSecret=
             # Directory (tenant) id, or "organizations" to sign in with any work account.
             tenantId=organizations
-            # The OneDrive folder that holds the encrypted data (used by plan, apply and restore).
-            # It cannot be overridden on the command line.
+            # The OneDrive folder that holds the encrypted data (used by plan and restore).
+            # Overridden by the <oneDrivePath> argument of the command line.
             oneDrivePath=
             # Redirect URI registered in the app registration. It must match exactly and point to
             # localhost; the app listens on its port and path while you sign in.
@@ -101,9 +101,8 @@ final class AppSettings {
     }
 
     /**
-     * The OneDrive folder that holds the encrypted data, or null if it is not set. It is read from the properties
-     * file only: neither an environment variable nor a command-line option can override it, so a run can never
-     * point at another folder by accident.
+     * The default OneDrive folder that holds the encrypted data, or null if it is not set. Read from the
+     * properties file only; the {@code <oneDrivePath>} argument of {@code plan} and {@code restore} wins.
      */
     String oneDrivePath() {
         String v = props.getProperty("oneDrivePath");
