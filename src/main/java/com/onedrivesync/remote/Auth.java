@@ -131,9 +131,18 @@ public final class Auth {
                     "code_challenge", challenge,
                     "code_challenge_method", "S256")));
             prompter.showLogin(url);
+            // the callback may arrive at the local server, or be pasted by the user (login on another computer)
+            Runnable stopListening = prompter.listenForPastedCallback(text -> {
+                Map<String, String> pasted = parseCallback(text);
+                if (pasted == null) {
+                    return false;
+                }
+                result.complete(pasted);
+                return true;
+            });
             Map<String, String> params;
             try {
-                params = result.get(5, TimeUnit.MINUTES);
+                params = result.get(10, TimeUnit.MINUTES);
             } catch (TimeoutException e) {
                 throw new IOException("Login timed out");
             } catch (InterruptedException e) {
@@ -141,6 +150,8 @@ public final class Auth {
                 throw new IOException("Login interrupted");
             } catch (java.util.concurrent.ExecutionException e) {
                 throw new IOException("Login failed", e);
+            } finally {
+                stopListening.run();
             }
             if (params.containsKey("error")) {
                 throw new IOException("Login failed: " + params.get("error") + " " + params.getOrDefault("error_description", ""));
@@ -205,6 +216,33 @@ public final class Auth {
                     .append(URLEncoder.encode(v, StandardCharsets.UTF_8));
         });
         return sb.toString();
+    }
+
+    /**
+     * Reads the parameters of a pasted callback: the whole address ({@code http://localhost:1234/?code=...&state=...}),
+     * or just its query part. Quotes and spaces around it are ignored.
+     *
+     * @return the parameters, or null if the text has neither a {@code code} nor an {@code error}
+     */
+    static Map<String, String> parseCallback(String text) {
+        if (text == null) {
+            return null;
+        }
+        String s = text.trim();
+        if (s.length() >= 2 && (s.startsWith("\"") && s.endsWith("\"") || s.startsWith("'") && s.endsWith("'"))) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        int hash = s.indexOf('#');
+        if (hash >= 0) {
+            s = s.substring(0, hash);
+        }
+        int q = s.indexOf('?');
+        String query = q >= 0 ? s.substring(q + 1) : s;
+        if (q < 0 && (s.contains("://") || !s.contains("="))) {
+            return null;
+        }
+        Map<String, String> params = parseQuery(query);
+        return params.containsKey("code") || params.containsKey("error") ? params : null;
     }
 
     private static Map<String, String> parseQuery(String raw) {

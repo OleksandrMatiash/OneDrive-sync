@@ -1,4 +1,5 @@
 target/
+logs/
 OneDriveSync.key
 OneDriveSync.properties
 OneDriveSync-plan-*.txt

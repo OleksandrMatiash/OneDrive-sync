@@ -19,10 +19,7 @@ import com.onedrivesync.remote.GraphStore;
 import com.onedrivesync.remote.LocalFolderStore;
 import com.onedrivesync.remote.RemoteStore;
 
-import java.awt.Desktop;
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -309,7 +306,7 @@ public final class Main {
             return null;
         }
         Auth auth = new Auth(clientId, settings.clientSecret(), settings.tenantId(), settings.redirectUri(),
-                Main::showLogin);
+                new ConsoleAuthPrompter(System.out, ConsoleInput.system(), settings.openBrowser()));
         return new GraphStore(new GraphClient(auth::accessToken));
     }
 
@@ -346,7 +343,7 @@ public final class Main {
             err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
             return 1;
         }
-        BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        ConsoleInput stdin = ConsoleInput.system();
         String planPath;
         if (positional.isEmpty()) {
             String newest = newestPlanFile();
@@ -626,18 +623,6 @@ public final class Main {
             }
         }
         return set;
-    }
-
-    private static void showLogin(java.net.URI url) {
-        System.out.println("Opening the browser to sign in to OneDrive. If it does not open, visit:");
-        System.out.println(url);
-        try {
-            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(url);
-            }
-        } catch (IOException | RuntimeException e) {
-            // the URL has been printed; the user can open it by hand
-        }
     }
 
     private static final class UsageException extends RuntimeException {

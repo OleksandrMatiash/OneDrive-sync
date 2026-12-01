@@ -29,6 +29,9 @@ final class AppSettings {
             # Leave it as is for "http://localhost" (any free port), or use a fixed one, for example:
             # redirectUri=http://localhost:8080/callback
             redirectUri=http://localhost
+            # Open a browser on this computer for the sign-in. Set to false when you sign in on another
+            # computer: copy the printed address there and paste the address it ends on back into the app.
+            # openBrowser=true
             # Parallel transfers for apply and restore (1-16). Overridden by --threads.
             # threads=4
             # How many of those threads take big files first, so one huge upload never blocks the small
@@ -86,6 +89,12 @@ final class AppSettings {
 
     String tenantId() {
         return setting("ONEDRIVESYNC_TENANT_ID", "tenantId", "organizations");
+    }
+
+    /** Whether to open a browser on this computer for the sign-in (default yes; the address is always printed). */
+    boolean openBrowser() {
+        String v = setting("ONEDRIVESYNC_OPEN_BROWSER", "openBrowser", "true");
+        return !(v.equalsIgnoreCase("false") || v.equalsIgnoreCase("no") || v.equals("0"));
     }
 
     /** Parallel transfers for {@code apply} and {@code restore}; the {@code --threads} option wins. */
