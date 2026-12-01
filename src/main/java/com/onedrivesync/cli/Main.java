@@ -37,7 +37,7 @@ import java.util.Set;
 public final class Main {
 
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar init
-    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar plan d:\_OneDrive_ test
+    // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar plan d:\_OneDrive_
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar apply OneDriveSync-plan-2026-11-20_17-29-03.txt
     // c:\PortablePrograms\jdk-17.0.2\bin\java -jar target\OneDriveSync.jar restore test D:\Restored
 
@@ -45,13 +45,15 @@ public final class Main {
     private static final String USAGE = """
             Usage:
               OneDriveSync init
-              OneDriveSync plan <localPath> <oneDrivePath> [--out plan.txt] [--exclude glob]...
+              OneDriveSync plan <localPath> [--out plan.txt] [--exclude glob]...
                                 [--no-delete] [--only upload,update,move,retime,delete] [--hash]
               OneDriveSync apply [<plan.txt>] [--threads N] [--big-threads B] [--big-threshold-mb M] [--verbose]
                                  (asks for the plan file if omitted)
-              OneDriveSync restore <oneDrivePath> <localPath> [--threads N] [--big-threads B]
+              OneDriveSync restore <localPath> [--threads N] [--big-threads B]
                                    [--big-threshold-mb M] [--verbose]
               OneDriveSync verify ...   (not implemented yet)
+
+            The OneDrive folder is oneDrivePath in OneDriveSync.properties; it cannot be given on the command line.
 
             apply and restore: Ctrl+C once stops after the running transfers finish; Ctrl+C twice aborts at once.
             Every run writes a log file to the "logs" folder (see logDir in OneDriveSync.properties).
@@ -209,6 +211,15 @@ public final class Main {
         return 0;
     }
 
+    /** The configured OneDrive folder, or null (after printing an error) if it is not set. */
+    private static String requireOneDrivePath(AppSettings settings, PrintStream err) {
+        String path = settings.oneDrivePath();
+        if (path == null) {
+            err.println("Error: oneDrivePath is not set. Fill it in " + settings.propertiesPath() + ".");
+        }
+        return path;
+    }
+
     private static int plan(AppSettings settings, List<String> args, PrintStream out, PrintStream err)
             throws IOException {
         List<String> positional = new ArrayList<>();
@@ -235,11 +246,15 @@ public final class Main {
                 }
             }
         }
-        if (positional.size() != 2) {
-            throw new UsageException("plan needs <localPath> and <oneDrivePath>");
+        if (positional.size() != 1) {
+            throw new UsageException("plan needs <localPath> only; the OneDrive folder is oneDrivePath in "
+                    + AppSettings.PROPERTIES_NAME);
         }
         Path localRoot = Path.of(positional.get(0));
-        String remotePath = positional.get(1);
+        String remotePath = requireOneDrivePath(settings, err);
+        if (remotePath == null) {
+            return 1;
+        }
 
         Path keyPath = settings.keyPath();
         if (!Files.isRegularFile(keyPath)) {
@@ -362,7 +377,16 @@ public final class Main {
             planPath = positional.get(0);
         }
         ParsedPlan plan = PlanFile.read(Path.of(planPath));
-        RemoteStore store = openStore(settings, localRemote, err);
+        String remotePath = requireOneDrivePath(settings, err);
+        if (remotePath == null) {
+            return 1;
+        }
+        if (!remotePath.equals(plan.remotePath())) {
+            err.println("Error: the plan was made for OneDrive folder '" + plan.remotePath()
+                    + "', but oneDrivePath in " + settings.propertiesPath() + " is '" + remotePath
+                    + "'. Make a new plan.");
+            return 1;
+        }        RemoteStore store = openStore(settings, localRemote, err);
         if (store == null) {
             return 1;
         }
@@ -485,10 +509,15 @@ public final class Main {
                 }
             }
         }
-        if (positional.size() != 2) {
-            throw new UsageException("restore needs <oneDrivePath> and <localPath>");
+        if (positional.size() != 1) {
+            throw new UsageException("restore needs <localPath> only; the OneDrive folder is oneDrivePath in "
+                    + AppSettings.PROPERTIES_NAME);
         }
         TransferOptions options = transferOptions(settings, threads, bigThreads, bigThresholdMb);
+        String remotePath = requireOneDrivePath(settings, err);
+        if (remotePath == null) {
+            return 1;
+        }
         Path keyPath = settings.keyPath();
         if (!Files.isRegularFile(keyPath)) {
             err.println("Error: key file not found: " + keyPath + ". Run 'init' first.");
@@ -506,7 +535,7 @@ public final class Main {
             out.println("Press Ctrl+C once to stop after the running transfers, twice to abort at once.");
             long started = System.currentTimeMillis();
             ExecutionResult result = new RestoreService(new KeyFile(keyPath), store)
-                    .restore(positional.get(0), Path.of(positional.get(1)), options, listener, token);
+                    .restore(remotePath, Path.of(positional.get(0)), options, listener, token);
             listener.finish();
 
             out.println();
